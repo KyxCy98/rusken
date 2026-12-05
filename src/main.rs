@@ -1,20 +1,36 @@
-//mod uname;
+mod uname;
 mod report;
-//mod check;
+mod check;
 
 use report::Report;
 
-fn run() -> i32 {
-    // let mut r = Report::new(); // -> kode mutasi
-    let r = Report::new(); // kode non mutasi
-    //	check::run_all(&mut r);
-    r.print();
-    if r.has_findings() { 1 } else { 0 }
+fn execute(filter: &[String]) -> Report {
+	let r = Report::new();
+	for check in checks::all() {
+		let wanted = filter.is_empty()
+			|| filter.iter().any(|w| w.eq_ignore_asii_case(check.name()));
+		if wanted {
+			check.run(&mut r);
+		}
+	}
+	r
+}
+
+fn run(filter: &[String]) -> i32 {
+	let r = execute(filter);
+	r.print();
+	if r.has_findings() {
+		1
+	} else {
+		0
+	}
 }
 
 fn main() {
-    std::process::exit(run());
+	let filter: Vec<String> = std::env::args().skip(1).collect();
+	std::process::exit(run(&filter));
 }
+
 
 #[cfg(test)]
 mod tests {
