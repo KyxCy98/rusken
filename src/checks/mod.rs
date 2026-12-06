@@ -1,4 +1,5 @@
 mod accounts;
+pub(crate) mod cvedb;
 mod dev;
 mod hardening;
 mod kernel;
@@ -6,29 +7,36 @@ mod mounts;
 mod sudo;
 mod sysctls;
 
-use crate::report::Report;
+use crate::engine::Check;
 
-pub use accounts::AccountCheck;
-pub use dev::DevCheck;
-pub use hardening::HardeningCheck;
-pub use kernel::KernelCheck;
-pub use mounts::MountsCheck;
-pub use sudo::SudoCheck;
-pub use sysctls::SystclCheck;
+/// Build the ordered list of inspection modules.
+///
+/// The order only affects report grouping. Every module uses the same shared
+/// context and the same finding infrastructure.
+pub fn all() -> Vec<Box<dyn Check>> {
+    let mut checks: Vec<Box<dyn Check>> = Vec::new();
 
-pub trait Check {
-	fn name(&self) -> &'static str;
-	fn run(&self, r: &mut Report);
+    checks.push(Box::new(kernel::KernelCheck));
+    checks.push(Box::new(sysctls::SysctlCheck));
+    checks.push(Box::new(mounts::MountsCheck));
+    checks.push(Box::new(dev::DevCheck));
+    checks.push(Box::new(sudo::SudoCheck));
+    checks.push(Box::new(accounts::AccountsCheck));
+    checks.push(Box::new(hardening::HardeningCheck));
+
+    return checks;
 }
 
-pub fn all() -> <Vec<Box<dyn Check>> {
-	vec![
-		Box::new(KernelCheck),
-		Box::new(SysctlCheck),
-		Box::new(MountsCheck),
-		Box::new(DevCheck),
-		Box::new(SudoCheck),
-		Box::new(AccountsCheck),
-		Box::new(HardeningCheck),
-	]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_checks_have_names() {
+        let checks = all();
+        assert!(checks.len() >= 7);
+        for check in checks {
+            assert_eq!(check.name().is_empty(), false);
+        }
+    }
 }

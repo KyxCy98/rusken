@@ -1,95 +1,132 @@
-mod uname;
+// The project deliberately uses explicit, expanded control flow and explicit
+// return statements. These style lints would otherwise rewrite the code into
+// the compressed form that the project explicitly avoids.
+#![allow(clippy::needless_return)]
+#![allow(clippy::bool_comparison)]
+#![allow(clippy::bool_assert_comparison)]
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::len_zero)]
+#![allow(clippy::vec_init_then_push)]
+#![allow(clippy::question_mark)]
+#![allow(clippy::if_same_then_else)]
+#![allow(clippy::single_match)]
+#![allow(clippy::collapsible_match)]
+#![allow(clippy::too_many_arguments)]
+
+mod checks;
+mod cve;
+mod engine;
+mod poc;
+mod privilege;
+mod probe;
 mod report;
-mod check;
+mod uname;
+mod validation;
 
-use report::Report;
+use engine::ScanContext;
 
-fn execute(filter: &[String]) -> Report {
-	let r = Report::new();
-	for check in checks::all() {
-		let wanted = filter.is_empty()
-			|| filter.iter().any(|w| w.eq_ignore_asii_case(check.name()));
-		if wanted {
-			check.run(&mut r);
-		}
-	}
-	r
-}
-
-fn run(filter: &[String]) -> i32 {
-	let r = execute(filter);
-	r.print();
-	if r.has_findings() {
-		1
-	} else {
-		0
-	}
-}
+const PROGRAM: &str = "rusken";
 
 fn main() {
-	let filter: Vec<String> = std::env::args().skip(1).collect();
-	std::process::exit(run(&filter));
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let exit_code = run(&arguments);
+    std::process::exit(exit_code);
 }
 
+fn run(arguments: &[String]) -> i32 {
+    if has_flag(arguments, "--help") {
+        print_help();
+        return 0;
+    }
+
+    if has_flag(arguments, "--version") {
+        println!("{} {}", PROGRAM, env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    if has_flag(arguments, "--list") {
+        print_checks();
+        return 0;
+    }
+
+    let mut filter = Vec::new();
+    for argument in arguments {
+        if argument.starts_with("--") {
+            continue;
+        }
+        filter.push(argument.clone());
+    }
+
+    let context = ScanContext::collect();
+    let report = engine::run(&context, &filter);
+    report.print();
+
+    if report.has_findings() {
+        return 1;
+    }
+
+    return 0;
+}
+
+fn has_flag(arguments: &[String], flag: &str) -> bool {
+    for argument in arguments {
+        if argument == flag {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn print_help() {
+    println!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
+    println!("Native Linux system security and integrity auditor.");
+    println!();
+    println!("Usage:");
+    println!("    {PROGRAM} [check ...]");
+    println!();
+    println!("Options:");
+    println!("    --list       List available checks");
+    println!("    --help       Show this help");
+    println!("    --version    Show the program version");
+    println!();
+    println!("Without a check name every module runs. Check names are");
+    println!("case-insensitive. The exit code is 1 when at least one");
+    println!("security finding is present and 0 otherwise.");
+}
+
+fn print_checks() {
+    let names = engine::check_names();
+    for name in names {
+        println!("{name}");
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn run_returns_valid_exit_code() {
-        let code = run();
-        assert!(code == 0 || code == 1, "exit code aneh: {code}");
+    fn help_returns_success() {
+        let arguments = vec!["--help".to_string()];
+        assert_eq!(run(&arguments), 0);
     }
 
     #[test]
-    fn ok_label_testing() {
-        //		let _ = uname::to_str(b"Linux\0");
-        let _ = report::Level::Ok.label();
+    fn version_returns_success() {
+        let arguments = vec!["--version".to_string()];
+        assert_eq!(run(&arguments), 0);
     }
 
     #[test]
-    fn ok_label_warning() {
-    	let _ = report::Level::Warn.label();
+    fn list_returns_success() {
+        let arguments = vec!["--list".to_string()];
+        assert_eq!(run(&arguments), 0);
     }
 
     #[test]
-    fn ok_label_fail() {
-    	let _ = report::Level::Fail.label();
-    }
-
-    #[test]
-    fn ok_label_info() {
-    	let _ = report::Level::Info.label();
-    }
-
-    #[test]
-    fn addreporting_information() {
-    	let mut r = Report::new();
-    	r.add(
-    		report::Level::Info,
-    		"Kernel",
-    		"Kernel Fingerprint",
-    		"Kernel information collected successfully",
-    	);
-    }
-
-    #[test]
-    fn addreporting_high() {
-    	let mut r = Report::new();
-    	r.add(
-    		report::Level::Warn,
-    		"Security",
-    		"Securitu configuration warning",
-    		"A Security configuration requires further review",
-    	);
-    }
-
-    #[test]
-    fn is_have_a_has_finding() {
-    	let r = Report::new();
-    	assert!(
-    		r.has_findings(),
-    		"Report should contain findings"
-    	);
+    fn flag_detection_is_exact() {
+        let arguments = vec!["--help".to_string()];
+        assert_eq!(has_flag(&arguments, "--help"), true);
+        assert_eq!(has_flag(&arguments, "--list"), false);
     }
 }

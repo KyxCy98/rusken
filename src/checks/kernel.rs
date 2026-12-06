@@ -1,1835 +1,1540 @@
-use super::Check;
-use crate::report::{Level, Report};
-use crate::uname;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::cve::Version;
+use crate::engine::{Check, Distro, ScanContext};
+use crate::report::{Report, Severity};
+use crate::validation::{self, Reachability};
+
+use super::cvedb;
 
 pub struct KernelCheck;
 
 impl Check for KernelCheck {
-	fn name(&self) -> &'static str {
-		"kernel"
-	}
-	fn run(&self, r: &mut Report) {
-		run(r);
-	}
-}
-
-pub fn run(r: &mut Report) {
-	let Some(state) = gather_state(r) else {
-		return
-	};
-	r.add(
-		Level::Info,
-		"Kernel",
-		"release",
-		state.release.clone()
-	);
-	r.add(
-		Level::Info,
-		"Kernel",
-		"version",
-		state.version.clone()
-	);
-	r.add(
-		Level::Info,
-		"Kernel",
-		"machine",
-		state.machine.clone()
-	);
-	if let Some(p) = state.config_src.as_ref() {
-		r.add(
-			Level::Info,
-			"Kernel",
-			"config",
-			format!("loaded from {}", p.display())
-		);
-	} else {
-		r.add(
-			Level::Info,
-			"Kernel",
-			"config",
-			"no /boot/config-* or /proc/config.gz. CVE Validation degraded"
-		);
-	}
-	
-	check_version(r, &state);
-	check_cmdline(r, &state);
-	check_secure_boot(r);
-	check_dkms(r);
-	check_modules(r, &state);
-	check_initramfs(r, &state.release);
-	check_grub(r, &state.release);
-	check_dmesg(r);
-	check_tainted(r, &state);
-	check_hardware(r);
-	
-	check_attack_surface(r, &state);
-	check_cpu_mitigations(r);
-	check_kernel_mitigations(r, &state);
-
-	check_backport_status(r, &state);
-	check_cve(r, &state);
-	
-	check_selftests(r);
-}
-
-
-
-//              KERNEL STATION
-//
-//
-//  Don't touch what you don't understand.
-//
-//  If it breaks, it was probably your fault.
-//  If it works, I have no idea why.
-//
-//  Tested on my machine.
-//  Blessed by the compiler.
-//
-//  This code knows things.
-//
-//  Thanks for using this tool.
-//
-
-#[derive(Debug, Clone, Copy, PartialEq)
-pub enum Distro {
-	Ubuntu,
-	Debian,
-	Other
-}
-
-pub struct KernelState {
-	release: String,
-	version: String,
-	machine: String,
-	parshed: Option<(u32, u32, u32)>,
-	distro: Distro,
-	config: Option<HashMap<String, String>>,
-	cnofig_src: Option<PathBuf>,
-	cmdline: String,
-	userns: Option<bool>,
-	lockdown: Option<String>,
-	loaded_modules: Option<Vec<String>>,
-}
-
-fn gahter_state(r: &mut Report) -> Option<KernelState> {
-	let u = match uname::uname() {
-		Ok(u) => u,
-		Err(e) => {
-			r.add(
-				Level::Fail,
-				"Kernel",
-				"uname",
-				format!("syscall failed:; {e}")
-			);
-			return None;
-		}
-	};
-
-	let release = uname::to_str(&u.release).to_string();
-	let version = uname::to_str(&u.version).to_string();
-	let machine = uname::to_str(&u.machine).to_string();
-	let parsed = parse_kver(&release);
-	let distro = detect_distro();
-
-	let (config, config_src) = match load_config(&release) {
-		Some((m, p)) => (Some(m), Some(p)),
-		None => (None, None),
-	};
-	
-	let cmdline = fs.read_to_string("/proc/cmdline")
-		.unwrap_or_default()
-		.trim()
-		.to_string();
-		
-	let userns = unprivileged_userns_enabled();
-	let lockdown = fs::read_to_string("/sys/kernel/security/lockdown")
-		.ok()
-		.map(|s| s.trim().to_string());
-		
-	let loaded_modules = fs::read_to_string("/proc/modules").ok().map(|t| {
-		t.lines()
-			.filter_map(|1| {
-				1.split_whitespace()
-					.next()
-					.map(|s| s.replace('_', "-"))
-			})
-			.collect()
-	});
-
-	Some(KernelState {
-		release,
-		version,
-		machine,
-		parsed,
-		distro,
-		config,
-		config_src,
-		cmdline,
-		userns,
-		lockdown,
-		loaded_modules,
-	})
-}
-
-fn detect_distro() -> Distro {
-    if let Ok(text) = fs::read_to_string("/etc/os-release") {
-        let mut is_ubuntu = false;
-        let mut is_debian = false;
-        for line in text.lines() {
-            if line.starts_with("ID=") {
-                let id = line.trim_start_matches("ID=").trim_matches('"');
-                match id {
-                    "ubuntu" => is_ubuntu = true,
-                    "debian" => is_debian = true,
-                    _ => {}
-                }
-            }
-            if line.starts_with("ID_LIKE=") {
-                let likes = line.trim_start_matches("ID_LIKE=").trim_matches('"');
-                if likes.contains("ubuntu") {
-                	is_ubuntu = true;
-                }
-                if likes.contains("debian") && !is_ubuntu {
-                	is_debian = true;
-                }
-            }
-        }
-        if is_ubuntu {
-        	return Distro::Ubuntu;
-        }
-        if is_debian { 
-        	return Distro::Debian;
-        }
-    }
-    if Path::new("/etc/debian_version").exists() {
-    	if let Ok(lsb) = fs::read_to_string("/etc/lsb-release") {
-    		if lsb.contains("Ubuntu") {
-    			return Distro::Ubuntu;
-    		}
-    		return Distro::Debian;
-    	}
-    	Distro::Other
-    }
-}
-
-fn check_version(r: %mut Report, state: &KernelState) {
-	let Some((maj, min, _)) = state.parsed else {
-		r.add(
-			Level::Warn,
-			"Kernel",
-			"kernel age",
-			format!("cannot parse release '{}'", state.release)
-		);
-		return;
-	};
-
-	let is_its = matches!((maj, min),
-		(4, 19) | (5, 4) | (5, 10) | (5, 15) |
-		(6, 1) | (6, 6,)| (6, 12) | (6, 13));
-
-	if maj < 5 {
-		r.add(
-			Level::Warn,
-			"Kernel",
-			"kernel age",
-			format!("outdated kernel series detected (major {maj}). consider upgrading to a supported release")
-		);
-	} else if is_lts {
-		r.add(
-			Level::Ok,
-			"Kernel",
-			"kernel age",
-			format!("LTS {maj}.{min} Kernel release detected")
-		);
-	} else {
-		r.add(
-			Level::Ok,
-			"Kernel",
-			"kernel age",
-			format!("kernel release {}.{}. no version age warning triggered", naj, min);
-		);
-	}
-
-	match state.distro {
-		Distro::Ubuntu => {
-			if let Some(abi) = ubuntu_abi(&state.release) {
-				r.add(
-					Level::Info,
-					"Kernel",
-					"ubuntu ABI",
-					format!("Ubuntu kernel ABI identified: {abi}")
-				)
-			}
-		}
-		Distro::Debian => {
-			if let Some(pkg) = debian_base_version(&state_version) {
-				r.add(
-					Level::Info,
-					"Kernel",
-					"debian source",
-					format!("Debian kernel package base identified: {pkg}")
-				);
-			}
-		}
-		Distro::Other => {}
-	}
-}
-
-fn check_cmdline(r: &mut Report, state: &KernelState) {
-    if state.cmdline.is_empty() {
-    	return;
+    fn name(&self) -> &'static str {
+        return "kernel";
     }
 
-    let tokens: Vec<&str> = state.cmdline.split_whitespace().collect();
-
-    let banned: &[(&str, Level, &str)] = &[
-        ("mitigations=off", Level::Fail,
-         "CPU security mitigations explicitly disabled via kernel cmdline"),
-        ("nopti", Level::Fail, "PTI mitigation disabled via kernel cmdline"),
-        ("nosmap", Level::Fail, "SMAP protection disabled via kernel cmdline"),
-        ("nosmep", Level::Fail, "SMEP protection disabled via kernel cmdline"),
-        ("nokaslr", Level::Warn, "KASLR explicitly disabled via kernel cmdline"),
-        ("slub_debug=FZPU", Level::Warn,
-         "SLUB debugging configuration may affect heap hardening"),
-        ("page_poison=0", Level::Warn, "page poisoning explicitly disabled"),
-        ("init_on_alloc=0", Level::Warn, "memory initialization on allocation explicitly disabled"),
-    ];
-    for (tok, lvl, msg) in banned {
-        if tokens.contains(tok) {
-           r.add(*lvl, "Kernel", "cmdline", *msg);
-        }
+    fn run(&self, context: &ScanContext, report: &mut Report) {
+        run(context, report);
     }
-    
-    if !tokens.iter().any(|t| t.starts_with("nokaslr")) {
-       r.add(
-       		Level::Ok,
-       		"Kernel",
-       		"cmdline",
-       		"KASLR not explicitly disabled via kernel cmdline"
-       	);
-    }
-    
-    if tokens.iter().any(|t| t.starts_with("iommu=")
-        || *t == "intel_iommu=on"
-        || *t == "amd_iommu=on")
-    {
-        r.add(
-             Level::Ok,
-             "Kernel",
-             "cmdline",
-             "IOMMU activation requested via kernel cmdline"
-        );
-    } else {
-        r.add(
-        	 Level::Info,
-        	 "Kernel",
-        	 "cmdline",
-             "IOMMU activation not requested via kernel cmdline"
-        );
-    }
- }
-
- fn check_secure_boot(r: &mut Report) {
-     let dir = Path::new("/sys/firmware/efi/efivars");
-     if !dir.is_dir() {
-         r.add(
-         	  Level::Info,
-         	  "Kernel",
-         	  "secure boot",
-         	  "EFI firmware environment not detected"
-         );
-         return;
-     }
-     let mut enabled = None;
-     if let Ok(entries) = fs::read_dir(dir) {
-         for e in entries.flatten() {
-             let n = e.file_name();
-             let n = n.to_string_lossy();
-             if n.starts_with("SecureBoot-") {
-                 if let Ok(buf) = fs::read(e.path()) {
-                     if buf.len() >= 5 {
-                     	enabled = Some(buf[4] == 1);
-                     }
-                 }
-             }
-         }
-     }
-     match enabled {
-         Some(true) => r.add(
-         	Level::Ok,"Kernel",
-         	"secure boot",
-         	"is enabled"
-         ),
-         Some(false) => r.add(
-         	Level::Warn, 
-         	"Kernel", 
-         	"secure boot", 
-         	"is disabled"
-         ),
-         None => r.add(
-         	Level::Info,
-         	"Kernel", 
-         	"secure boot",
-         	"Secure Boot state could not be determined"
-         ),
-     }
- }
-
- fn check_dkms(r: &mut Report) {
- 	let base = Path::new("/var/lib/dkms");
- 	if !base.is_dir() {
- 		r.add(
- 			Level::Info,
- 			"Kernel",
- 			"dkms",
- 			"DKMS framework is not installed"
- 		)
- 		return;
- 	}
- 	let cur = uname::uname().ok().map(|u| uname::to_str(&u.release).to_string());
- 	let OK(mods) = fs::read_dir(base) else {
- 		return;
- 	};
-	for m in mods.flatten() {
-        let mname = m.file_name().to_string_lossy().into_owned();
-        let Ok(vers) = fs::read_dir(m.path()) else {
-        	continue;
-        };
-        for v in vers.flatten() {
-            let vname = v.file_name().to_string_lossy().into_owned();
-            let built = cur.as_deref().map(|cur| {
-                fs::read_dir(v.path()).ok().into_iter().flatten().flatten()
-                    .any(|k| k.file_name().to_string_lossy() == cur)
-            }).unwrap_or(false);
-            let (lvl, tag) = if built {
-                (
-                	Level::Ok,
-                	"module {mname} ({vname}) built for current kernel"
-                )
-            } else {
-                (
-                	Level::Warn,
-                	"module {mname} ({vname}) has no build detected for current kernel"
-                )
-            };
-            r.add(
-            	lvl,
-            	"Kernel",
-            	"dkms",
-            	format!("{mname} {vname} {tag}")
-            );
-        }
-     }
- }
-
- fn check_modules(r: &mut Report, state: &KernelState) {
-     match state.loaded_modules.as_ref() {
-         Some(mods) => {
-             r.add(
-             	Level::Info,
-             	"Kernel",
-             	"modules",
-             	format!("{} loaded", mods.len())
-             );
-             let danger = [
-             	"algif-aead",
-             	"af-alg",
-             	"nf-tables",
-             	"io-uring",
-             	"esp4",
-             	"esp6",
-             	"ksmbd"
-             ];
-             for m in danger {
-                 if mods.iter().any(|x| x == m) {
-                     r.add(
-                     	Level::Info,
-                     	"Kernel",
-                     	"module_loaded",
-                     	m
-                     );
-                 }
-             }
-         }
-         None => r.add(
-         	Level::Info,
-         	"Kernel",
-         	"modules",
-         	"unable to read loaded kernel modules"
-         ),
-     }
- }
-
- fn check_initramfs(r: &mut Report, release: &str) {
-     let c = [
-         format!("/boot/initramfs-{release}.img"),
-         format!("/boot/initrd.img-{release}"),
-         format!("/boot/initrd-{release}"),
-     ];
-     match c.iter().find(|p| Path::new(p).is_file()) {
-         Some(p) => r.add(
-         	Level::Ok,
-         	"Kernel",
-         	"initramfs",
-            format!("initramfs image found: {p}")
-         ),
-         None => r.add(
-         	Level::Fail,
-         	"Kernel",
-         	"initramfs",
-            format!("no initramfs image detected for kernel release {release}")
-         ),
-     }
- }
-
- fn check_grub(r: &mut Report, release: &str) {
-     for p in ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg", "/etc/grub2.cfg"] {
-         if let Ok(text) = fs::read_to_string(p) {
-             if text.contains(release) {
-                 r.add(
-                 	Level::Ok,
-                 	"Kernel",
-                 	"grub",
-                    format!("kernel release {release} referenced in GRUB configuration {p}")
-                 );
-             } else {
-                 r.add(
-                 	Level::Warn,
-                 	"Kernel",
-                 	"grub",
-                    format!("kernel release {release} not referenced in GRUB configuration {p}"));
-             }
-             return;
-         }
-     }
-     r.add(
-     	Level::Info,
-     	"Kernel",
-     	"grub",
-     	"GRUB configuration file not found in standard locations");
- }
-
- fn check_dmesg(r: &mut Report) {
-     let Ok(out) = Command::new("dmesg").arg("-T").output() else {
-         r.add(
-         	Level::Warn,
-         	"Kernel",
-         	"dmesg",
-         	"unable to execute dmesg command"
-         );
-         return;
-     };
-     if !out.status.success() {
-         r.add(
-         	Level::Warn,
-         	"Kernel",
-         	"dmesg",
-            "kernel log access denied. check permissions or dmesg_restrict"
-         );
-         return;
-     }
-     let text = String::from_utf8_lossy(&out.stdout);
-     let pats = [
-         "Kernel panic",
-         "Call Trace",
-         "BUG:",
-         "Oops",
-         "general protection fault",
-         "WARNING:",
-         "UBSAN:",
-         "KASAN:",
-         "refcount_t: underflow",
-         "refcount_t: saturated",
-     ];
-     let hits: Vec<_> = text.lines()
-         .filter(|l| pats.iter().any(|p| l.contains(p)))
-         .map(|l| l.trim().to_string())
-         .take(5)
-         .collect();
-     if hits.is_empty() {
-         r.add(
-         	Level::Ok,
-         	"Kernel",
-         	"dmesg",
-         	"no matching kernel fault or diagnostic patterns detected"
-         );
-     } else {
-         r.add(
-         	Level::Fail,
-         	"Kernel",
-         	"dmesg",
-            format!("{} matching diagnostic entries detected: {}", hits.len(), hits.join(" | "))
-         );
-     }
- }
+}
 
 const TAINT_FLAGS: &[&str] = &[
-    "G:proprietary-module",
-    "F:forced-module-load",
-    "S:smp-unsupported",
-    "R:forced-module-unload",
-    "M:machine-check",
-    "B:bad-page",
-    "U:user-requested",
-    "D:oops-or-panic",
-    "A:acpi-override",
-    "W:kernel-warning",
-    "C:staging-driver",
-    "I:firmware-workaround",
-    "O:out-of-tree-module",
-    "E:unsigned-module",
-    "L:soft-lockup",
-    "K:livepatched",
-    "X:aux-taint",
-    "T:struct-randomization",
-    "N:test-module",
+    "proprietary module",
+    "forced module load",
+    "SMP unsupported",
+    "forced module unload",
+    "machine check",
+    "bad page",
+    "user-requested taint",
+    "kernel oops or panic",
+    "ACPI override",
+    "kernel warning",
+    "staging driver",
+    "firmware workaround",
+    "out-of-tree module",
+    "unsigned module",
+    "soft lockup",
+    "livepatched",
+    "aux taint",
+    "struct randomization",
+    "test module",
 ];
 
-fn check_tainted(r: &mut Report, _state: &KernelState) {
-    let Ok(s) = fs::read_to_string("/proc/sys/kernel/tainted") else {
-    	return;
+pub fn run(context: &ScanContext, report: &mut Report) {
+    let identity = match &context.kernel {
+        Some(identity) => identity,
+        None => {
+            report.inaccessible(
+                "kernel",
+                "uname",
+                "the uname syscall failed; kernel identity is unavailable",
+            );
+            return;
+        }
     };
-    let Ok(v) = s.trim().parse::<u64>() else {
-    	return;
-    };
-    if v == 0 {
-        r.add(
-        	Level::Ok,
-        	"Kernel",
-        	"tainted",
-        	"0 (clean)"
-        );
-        return;
-    }
-    let decoded: Vec<&str> = TAINT_FLAGS.iter().enumerate()
-        .filter(|(i, _)| v & (1u64 << i) != 0)
-        .map(|(_, name)| *name)
-        .collect();
-    let severity = if v & (1 << 7) != 0 {
-    	Level::Fail
-    } else {
-    	Level::Warn
-    };
-    r.add(
-    	severity,
-    	"Kernel",
-    	"tainted",
-        format!("0x{v:x} [{}]", decoded.join(", "))
+
+    report.info("kernel", "sysname", identity.sysname.clone());
+    report.info("kernel", "release", identity.release.clone());
+    report.info("kernel", "version", identity.version.clone());
+    report.info("kernel", "machine", identity.machine.clone());
+    report.info(
+        "kernel",
+        "distribution",
+        format!(
+            "{} ({})",
+            context.distro.label(),
+            context.os_release.pretty_name
+        ),
     );
+    report.info("kernel", "privilege", context.privilege.describe());
+
+    let config = load_kernel_config(&identity.release);
+
+    if config.is_some() {
+        report.clean(
+            "kernel",
+            "config",
+            "kernel configuration is available for CVE gating",
+        );
+    } else {
+        report.inaccessible(
+            "kernel",
+            "config",
+            "no /boot/config or /proc/config.gz; CVE validation is degraded",
+        );
+    }
+
+    check_version_age(context, &identity.release, report);
+    check_cmdline(report);
+    check_secure_boot(report);
+    check_dkms(&identity.release, report);
+    check_modules(report);
+    check_initramfs(&identity.release, report);
+    check_grub(&identity.release, report);
+    check_dmesg(report);
+    check_tainted(report);
+    check_hardware(report);
+    check_attack_surface(report);
+    check_cpu_mitigations(report);
+    check_kernel_mitigations(report);
+    check_backport(context, &identity.release, report);
+    check_cves(context, &identity.release, &config, report);
+    check_selftests(report);
 }
 
-fn check_hardware(r: &mut Report) {
-    if let Ok(mi) = fs::read_to_string("/proc/meminfo") {
-        let pick = |k: &str| {
-            mi.lines().find(|l| l.starts_with(k)).unwrap_or("").trim().to_string()
-        };
-        r.add(
-        	Level::Info,
-        	"Kernel",
-        	"meminfo",
-            format!("{} | {}", pick("MemTotal:"), pick("MemAvailable:"))
-        );
-    }
-
-    let tz = Path::new("/sys/class/thermal");
-    if tz.is_dir() {
-        let mut max = 0.0f32;
-        let mut hot = Vec::new();
-        if let Ok(es) = fs::read_dir(tz) {
-            for e in es.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if !n.starts_with("thermal_zone") {
-                	continue;
-                }
-                if let Ok(s) = fs::read_to_string(e.path().join("temp")) {
-                    if let Ok(mc) = s.trim().parse::<f32>() {
-                        let c = mc / 1000.0;
-                        if c > max {
-                        	max = c;
-                        }
-                        if c >= 90.0 {
-                        	hot.push(format!("{n}={c:.1}C"));
-                        }
-                    }
-                }
-            }
-        }
-        if hot.is_empty() {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"thermal",
-            	format!("max {max:.1}C")
-            );
-        } else {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"thermal",
-                format!("hot zones: {}", hot.join(", "))
-            );
-        }
-    }
-
-    let ps = Path::new("/sys/class/power_supply");
-    if ps.is_dir() {
-        if let Ok(es) = fs::read_dir(ps) {
-            for e in es.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if let Ok(s) = fs::read_to_string(e.path().join("status")) {
-                    r.add(
-                    	Level::Info,
-                    	"Kernel",
-                    	"power",
-                        format!("{n}: {}", s.trim())
-                    );
-                }
-            }
-        }
-    }
+fn parse_kernel_version(release: &str) -> Option<Version> {
+    return Version::parse(release);
 }
 
-fn check_attack_surface(r: &mut Report, state: &KernelState) {
-    match state.userns {
-        Some(true) => r.add(
-        	Level::Warn,
-        	"Kernel",
-        	"userns",
-            "unprivileged userns ENABLED — broad LPE surface"
-        ),
-        Some(false) => r.add(
-        	Level::Ok,
-        	"Kernel",
-        	"userns",
-            "unprivileged userns disabled"
-        ),
-        None => r.add(
-        	Level::Info,
-        	"Kernel",
-        	"userns",
-        	"unknown"
-        ),
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/unprivileged_bpf_disabled") {
-        r.add(if v == "0" {
-        	Level::Warn
-        } else {
-        	Level::Ok 
-        },
-            "Kernel",
-            "bpf",
-            format!("unprivileged_bpf_disabled={v}")
-        );
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/perf_event_paranoid") {
-        if let Ok(n) = v.parse::<i32>() {
-            r.add(if n < 2 {
-            	Level::Warn
-            } else { 
-            	Level::Ok
-            },
-                "Kernel",
-                "perf",
-                format!("perf_event_paranoid={n}")
-            );
-        }
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/kptr_restrict") {
-        if v == "0" {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"kptr_restrict",
-                "0 — kernel pointers exposed (KASLR bypass)"
-            );
-        }
-    }
-	if let Some(v) = read_sysctl("/proc/sys/kernel/yama/ptrace_scope") {
-        if v == "0" {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"ptrace",
-                "yama/ptrace_scope=0 — any process can ptrace");
-        }
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/randomize_va_space") {
-        if v == "0" {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"aslr",
-            	"ASLR disabled"
-            );
-        } else {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"aslr",
-                format!("randomize_va_space={v}")
-            );
-        }
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/vm/mmap_min_addr") {
-        if let Ok(n) = v.parse::<u64>() {
-            if n == 0 {
-                r.add(
-                	Level::Fail,
-                	"Kernel",
-                	"mmap_min_addr",
-                    "=0 — NULL-deref LPEs exploitable"
-                );
-            }
-        }
-    }
-	if let Some(v) = read_sysctl("/proc/sys/kernel/io_uring_disabled") {
-        r.add(if v == "0" {
-        	Level::Info
-        } else {
-        	Level::Ok
-        },
-            "Kernel",
-            "io_uring",
-            format!("io_uring_disabled={v}")
-        );
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/kexec_load_disabled") {
-        if v == "0" {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"kexec",
-                "kexec_load_disabled=0 — kexec attack surface open"
-            );
-        }
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/vm/unprivileged_userfaultfd") {
-        if v == "1" {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"userfaultfd",
-                "unprivileged userfaultfd enabled"
-            );
-        }
-    }
-
-    let mut fs_ok = 0;
-    let mut fs_total = 0;
-    for (path, safe) in [
-        ("/proc/sys/fs/protected_symlinks", "1"),
-        ("/proc/sys/fs/protected_hardlinks", "1"),
-        ("/proc/sys/fs/protected_fifos", "2"),
-        ("/proc/sys/fs/protected_regular", "2"),
-    ] {
-        fs_total += 1;
-        if let Some(v) = read_sysctl(path) {
-            if v == safe {
-            	fs_ok += 1;
-            }
-        }
-    }
-    if fs_total > 0 {
-        r.add(if fs_ok == fs_total {
-        	Level::Ok
-        } else {
-        	Level::Warn
-        },
-              "Kernel",
-              "fs_protected",
-              format!("{fs_ok}/{fs_total} symlink/hardlink/fifo guards enabled")
-        );
-    }
-}
-
-fn check_cpu_mitigations(r: &mut Report) {
-    let dir = Path::new("/sys/devices/system/cpu/vulnerabilities");
-    if !dir.is_dir() {
-        r.add(
-        	Level::Info,
-        	"Kernel",
-        	"cpu_mitigations",
-            "sysfs entry not present"
-        );
-        return;
-    }
-    let Ok(es) = fs::read_dir(dir) else {
-    	return;
-    };
-    for e in es.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if let Ok(s) = fs::read_to_string(e.path()) {
-            let s = s.trim();
-            let lvl = if s.contains("Vulnerable") {
-            	Level::Fail
-            } else if s.contains("Unknown") { 
-            	Level::Warn
-            } else {
-            	Level::Ok
-            };
-            r.add(
-            	lvl,
-            	"Kernel",
-            	"cpu_mitig",
-            	format!("{n}: {s}")
-            );
-        }
-    }
-}
-
-fn check_kernel_mitigations(r: &mut Report, state: &KernelState) {
-    match state.lockdown.as_deref() {
-        Some(s) if s.contains("[confidentiality]") =>
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"lockdown",
-            	"confidentiality — strongest"
-            ),
-        Some(s) if s.contains("[integrity]") =>
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"lockdown",
-            	"integrity"
-            ),
-        Some(s) if s.contains("[none]") =>
-            r.add(
-            	Level::Info,
-            	"Kernel", 
-            	"lockdown", 
-            	"none"
-            ),
-        Some(s) => r.add(
-        		Level::Info,
-        		"Kernel",
-        		"lockdown",
-        		s
-        	),
-        None => r.add(
-        		Level::Info,
-        		"Kernel",
-        		"lockdown",
-        		"not available"
-        	),
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/module_sig_enforce") {
-        r.add(if v == "1" {
-        	Level::Ok 
-        } else {
-        	Level::Warn
-        },
-            "Kernel",
-            "module_sig",
-            format!("enforced={v}")
-        );
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/modules_disabled") {
-        if v == "1" {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"modules_disabled",
-                "1 (cannot load modules)"
-            );
-        }
-    }
-
-    if let Ok(text) = fs::read_to_string("/proc/kallsyms") {
-        let mut sample = None;
-        for line in text.lines().take(50) {
-            if let Some(addr) = line.split_whitespace().next() {
-                if addr.len() > 8 && addr != "0000000000000000" {
-                    sample = Some(addr.to_string());
-                    break;
-                }
-            }
-        }
-        match sample {
-            Some(_) => r.add(
-            	Level::Info,
-            	"Kernel",
-            	"kaslr",
-                "addresses readable (kptr_restrict permits)"
-            ),
-            None => r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"kaslr",
-                "kallsyms hidden (kptr_restrict=1/2)"
-            ),
-        }
-    }
-
-    if let Some(v) = read_sysctl("/proc/sys/kernel/init_on_alloc") {
-        r.add(if v == "1" {
-        	Level::Ok
-        } else {
-        	Level::Info
-        },
-            "Kernel",
-            "init_on_alloc",
-            v
-        );
-    }
-}
-
-fn check_backport_status(r: &mut Report, state: &KernelState) {
-    match state.distro {
-        Distro::Ubuntu => check_ubuntu_backport(r, state),
-        Distro::Debian => check_debian_backport(r, state),
-        Distro::Other => {
-            r.add(
-            	Level::Info,
-            	"Kernel",
-            	"backport",
-                "non-Ubuntu/Debian distro — consult vendor security tracker"
-            );
-        }
-    }
-}
-
-fn check_ubuntu_backport(r: &mut Report, state: &KernelState) {
-    let Some(abi) = ubuntu_abi(&state.release) else {
-        r.add(
-        	Level::Warn,
-        	"Kernel",
-        	"ubuntu_abi",
-            format!("cannot parse ABI from '{}'", state.release)
-        );
-        return;
-    };
-
-    let flavour = ubuntu_flavour(&state.release);
-    if let Some(f) = flavour.as_deref() {
-        if f != "generic" && f != "generic-64k" {
-            r.add(
-            	Level::Info,
-            	"Kernel",
-            	"ubuntu_abi",
-                format!("flavour '{f}' uses derivative ABI sequence (starts at 1000)")
-            );
-        }
-    }
-
-    let pkg_candidates = [
-        format!("linux-image-{}", state.release),
-        format!("linux-image-{}-generic", state.release),
+fn is_lts_series(major: u32, minor: u32) -> bool {
+    let series = [
+        (4, 19),
+        (5, 4),
+        (5, 10),
+        (5, 15),
+        (6, 1),
+        (6, 6),
+        (6, 12),
     ];
-    for pkg in &pkg_candidates {
-        if let Ok(v) = dpkg_version(pkg) {
-            r.add(
-            	Level::Info,
-            	"Kernel",
-            	"ubuntu_package",
-                format!("{pkg} = {v}")
+
+    for candidate in series {
+        if candidate.0 == major && candidate.1 == minor {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+fn check_version_age(context: &ScanContext, release: &str, report: &mut Report) {
+    let version = match parse_kernel_version(release) {
+        Some(version) => version,
+        None => {
+            report.suspected(
+                Severity::Medium,
+                "kernel",
+                "kernel age",
+                format!("cannot parse release {release}"),
             );
+            return;
+        }
+    };
+
+    if version.major < 5 {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "kernel age",
+            format!(
+                "major {} is old; upgrade to a supported release",
+                version.major
+            ),
+        );
+        return;
+    }
+
+    if is_lts_series(version.major, version.minor) {
+        report.clean(
+            "kernel",
+            "kernel age",
+            format!("LTS series {}.{}", version.major, version.minor),
+        );
+        return;
+    }
+
+    report.clean(
+        "kernel",
+        "kernel age",
+        format!("release {}.{}", version.major, version.minor),
+    );
+
+    let _ = context;
+}
+
+fn check_cmdline(report: &mut Report) {
+    let text = match fs::read_to_string("/proc/cmdline") {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+
+    if text.trim().is_empty() {
+        return;
+    }
+
+    let mut tokens: Vec<&str> = Vec::new();
+    for token in text.split_whitespace() {
+        tokens.push(token);
+    }
+
+    let banned: &[(&str, Severity, &str)] = &[
+        ("mitigations=off", Severity::High, "CPU mitigations are disabled"),
+        ("nopti", Severity::High, "page table isolation is disabled"),
+        ("nosmap", Severity::High, "SMAP protection is disabled"),
+        ("nosmep", Severity::High, "SMEP protection is disabled"),
+        ("nokaslr", Severity::Medium, "KASLR is disabled"),
+        ("page_poison=0", Severity::Medium, "page poisoning is disabled"),
+        ("init_on_alloc=0", Severity::Medium, "allocation initialization is disabled"),
+    ];
+
+    for item in banned {
+        let mut present = false;
+        for token in &tokens {
+            if *token == item.0 {
+                present = true;
+                break;
+            }
+        }
+        if present {
+            report.suspected(item.1, "kernel", "cmdline", item.2);
+        }
+    }
+
+    let mut kaslr_disabled = false;
+    for token in &tokens {
+        if token.starts_with("nokaslr") {
+            kaslr_disabled = true;
+            break;
+        }
+    }
+    if kaslr_disabled == false {
+        report.clean(
+            "kernel",
+            "cmdline",
+            "KASLR is not disabled on the kernel command line",
+        );
+    }
+
+    let mut iommu = false;
+    for token in &tokens {
+        if token.starts_with("iommu=") {
+            iommu = true;
+            break;
+        }
+        if *token == "intel_iommu=on" {
+            iommu = true;
+            break;
+        }
+        if *token == "amd_iommu=on" {
+            iommu = true;
             break;
         }
     }
 
-    if Path::new("/var/run/reboot-required").exists() {
-        r.add(
-        	Level::Warn,
-        	"Kernel",
-        	"reboot_required",
-            "kernel update installed but not yet rebooted — running ABI may be vulnerable"
+    if iommu {
+        report.clean("kernel", "cmdline", "IOMMU activation is requested");
+    } else {
+        report.info("kernel", "cmdline", "IOMMU activation is not requested");
+    }
+}
+
+fn check_secure_boot(report: &mut Report) {
+    let directory = Path::new("/sys/firmware/efi/efivars");
+
+    if directory.is_dir() == false {
+        report.info(
+            "kernel",
+            "secure boot",
+            "EFI firmware environment is not present",
         );
+        return;
     }
 
-    if let Ok(es) = fs::read_dir("/boot") {
-        let mut newest: Option<String> = None;
-        for e in es.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("vmlinuz-") {
-                let ver = n.trim_start_matches("vmlinuz-");
-                if newest.as_deref().map(|cur| ver > cur).unwrap_or(true) {
-                    newest = Some(ver.to_string());
-                }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => {
+            report.inaccessible("kernel", "secure boot", "efivars unreadable");
+            return;
+        }
+    };
+
+    let mut state = None;
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+
+        if name.starts_with("SecureBoot-") == false {
+            continue;
+        }
+
+        if let Ok(buffer) = fs::read(entry.path()) {
+            if buffer.len() >= 5 {
+                state = Some(buffer[4] == 1);
             }
         }
-        if let Some(newest) = newest {
-            if newest != state.release {
-                r.add(
-                	Level::Warn,
-                	"Kernel",
-                	"stale_kernel",
-                    format!("running {} but newest in /boot is {} — reboot to apply patches", state.release, newest)
+    }
+
+    match state {
+        Some(true) => {
+            report.clean("kernel", "secure boot", "enabled");
+        }
+        Some(false) => {
+            report.suspected(
+                Severity::Medium,
+                "kernel",
+                "secure boot",
+                "disabled",
+            );
+        }
+        None => {
+            report.inaccessible(
+                "kernel",
+                "secure boot",
+                "state could not be determined",
+            );
+        }
+    }
+}
+
+fn check_dkms(release: &str, report: &mut Report) {
+    let base = Path::new("/var/lib/dkms");
+
+    if base.is_dir() == false {
+        report.info("kernel", "dkms", "DKMS is not installed");
+        return;
+    }
+
+    let modules = match fs::read_dir(base) {
+        Ok(modules) => modules,
+        Err(_) => return,
+    };
+
+    for module in modules.flatten() {
+        let module_name = module.file_name().to_string_lossy().into_owned();
+        let versions = match fs::read_dir(module.path()) {
+            Ok(versions) => versions,
+            Err(_) => continue,
+        };
+
+        for version in versions.flatten() {
+            let version_name = version.file_name().to_string_lossy().into_owned();
+            let mut built = false;
+
+            if let Ok(entries) = fs::read_dir(version.path()) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == release {
+                        built = true;
+                        break;
+                    }
+                }
+            }
+
+            if built {
+                report.clean(
+                    "kernel",
+                    "dkms",
+                    format!("{module_name} {version_name} is built for {release}"),
+                );
+            } else {
+                report.suspected(
+                    Severity::Medium,
+                    "kernel",
+                    "dkms",
+                    format!(
+                        "{module_name} {version_name} has no build for {release}"
+                    ),
                 );
             }
         }
     }
-
-    r.add(
-    	Level::Info,
-    	"Kernel",
-    	"ubuntu_backport",
-        format!("running ABI {abi} — verify against https://ubuntu.com/security/cves?q=&package=linux")
-    );
 }
 
-fn check_debian_backport(r: &mut Report, state: &KernelState) {
-    let base = debian_base_version(&state.release);
-    if let Some(b) = &base {
-        r.add(
-        	Level::Info,
-        	"Kernel",
-        	"debian_source",
-        	b
-        );
-    }
-
-    let pkg = format!("linux-image-{}", state.release);
-    if let Ok(v) = dpkg_version(&pkg) {
-        r.add(
-        	Level::Info,
-        	"Kernel",
-        	"debian_package",
-        	format!("{pkg} = {v}")
-        );
-    } else {
-        if let Ok(out) = Command::new("dpkg-query")
-            .args(["-W", "-f=${Package}=${Version}\n", "linux-image-*"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let lines: Vec<&str> = text.lines().take(3).collect();
-                if !lines.is_empty() {
-                    r.add(
-                    	Level::Info,
-                    	"Kernel",
-                    	"debian_packages",
-                        lines.join(" | ")
-                    );
-                }
-            }
+fn check_modules(report: &mut Report) {
+    let text = match fs::read_to_string("/proc/modules") {
+        Ok(text) => text,
+        Err(_) => {
+            report.inaccessible(
+                "kernel",
+                "modules",
+                "unable to read loaded kernel modules",
+            );
+            return;
         }
-    }
-
-    if Path::new("/var/run/reboot-required").exists() {
-        r.add(
-        	Level::Warn,
-        	"Kernel",
-        	"reboot_required",
-            "kernel update installed but not yet rebooted"
-        );
-    }
-
-    r.add(
-    	Level::Info,
-    	"Kernel",
-    	"debian_backport",
-        "Debian uname release does NOT reflect patched source version — verify against https://security-tracker.debian.org/tracker/"
-    );
-}
-
-type Gate = fn(&KernelState) -> Option<bool>;
-
-struct Cve {
-    id: &'static str,
-    desc: &'static str,
-    branches: &'static [((u32, u32, u32), (u32, u32, u32))],
-    configs: &'static [&'static str],
-    required_module: Option<&'static str>,
-    gates: &'static [(&'static str, Gate)],
-    ubuntu_fixed_abi: Option<u32>,
-    debian_fixed_version: Option<(&'static str, u32, u32)>,
-}
-
-const CVES: &[Cve] = &[
-    // -----------------------------------------------------------------------
-    // 2021
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2021-4034",
-        desc: "PwnKit — pkexec argument injection",
-        branches: &[],
-        configs: &[],
-        required_module: None,
-        gates: &[("pkexec+SUID present", |_| Some(pkexec_vulnerable()))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-
-    // -----------------------------------------------------------------------
-    // 2022
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2022-0847",
-        desc: "Dirty Pipe — pipe buffer UAF",
-        branches: &[
-            ((5, 8, 0), (5, 16, 11)),
-            ((5, 15, 0), (5, 15, 25)),
-            ((5, 10, 0), (5, 10, 102)),
-        ],
-        configs: &[],
-        required_module: None,
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: Some(29),
-        debian_fixed_version: Some(("5.10", 5, 10, 0)),
-    },
-    Cve {
-        id: "CVE-2022-0185",
-        desc: "fs_context heap overflow",
-        branches: &[
-            ((5, 1, 0), (5, 16, 2)),
-            ((5, 15, 0), (5, 15, 16)),
-            ((5, 10, 0), (5, 10, 93)),
-            ((5, 4, 0), (5, 4, 172)),
-            ((4, 19, 0), (4, 19, 226)),
-        ],
-        configs: &["CONFIG_FS_CONTEXT"],
-        required_module: None,
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(27),
-        debian_fixed_version: None,
-    },
-    // -----------------------------------------------------------------------
-    // 2023
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2023-0386",
-        desc: "OverlayFS privilege escalation",
-        branches: &[((5, 11, 0), (6, 1, 9))],
-        configs: &["CONFIG_OVERLAY_FS"],
-        required_module: None,
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(30),
-        debian_fixed_version: Some(("6.1", 6, 1, 0)),
-    },
-    Cve {
-        id: "CVE-2023-32233",
-        desc: "nf_tables UAF (LPE)",
-        branches: &[((6, 3, 0), (6, 3, 2))],
-        configs: &["CONFIG_NF_TABLES"],
-        required_module: Some("nf-tables"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(25),
-        debian_fixed_version: None,
-    },
-
-    // -----------------------------------------------------------------------
-    // 2024
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2024-1086",
-        desc: "nf_tables double-free (LPE)",
-        branches: &[((5, 14, 0), (6, 7, 3))],
-        configs: &["CONFIG_NF_TABLES"],
-        required_module: Some("nf-tables"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(39),
-        debian_fixed_version: Some(("6.1", 6, 1, 76)),
-    },
-    Cve {
-        id: "CVE-2024-0582",
-        desc: "io_uring page UAF (LPE)",
-        branches: &[((6, 4, 0), (6, 7, 0))],
-        configs: &["CONFIG_IO_URING"],
-        required_module: Some("io-uring"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: Some(33),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2024-26809",
-        desc: "nft_set_pipapo double-free (LPE)",
-        branches: &[((5, 19, 0), (6, 8, 2))],
-        configs: &["CONFIG_NF_TABLES"],
-        required_module: Some("nf-tables"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(41),
-        debian_fixed_version: Some(("6.1", 6, 1, 83)),
-    },
-    Cve {
-        id: "CVE-2024-36974",
-        desc: "taprio OOB write (LPE)",
-        branches: &[
-            ((5, 5, 0), (5, 10, 222)),
-            ((6, 7, 0), (6, 9, 6)),
-        ],
-        configs: &["CONFIG_NET_SCH_TAPRIO"],
-        required_module: Some("sch-taprio"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2024-41010",
-        desc: "netfilter nf_tables LPE",
-        branches: &[
-            ((6, 6, 0), (6, 9, 10)),
-            ((6, 7, 0), (6, 9, 10)),
-        ],
-        configs: &["CONFIG_NF_TABLES"],
-        required_module: Some("nf-tables"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: Some(("6.1", 6, 1, 176)),
-    },
-    // -----------------------------------------------------------------------
-    // 2025
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2025-21756",
-        desc: "vsock UAF — transport reassignment",
-        branches: &[
-            ((5, 15, 0), (5, 15, 200)),
-            ((6, 1, 0), (6, 1, 170)),
-            ((6, 6, 0), (6, 6, 100)),
-            ((6, 12, 0), (6, 12, 20)),
-        ],
-        configs: &["CONFIG_VSOCKETS"],
-        required_module: Some("vsock"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: Some(("6.1", 6, 1, 170)),
-    },
-    Cve {
-        id: "CVE-2025-37947",
-        desc: "ksmbd streams_xattr OOB write (LPE)",
-        branches: &[((6, 13, 0), (6, 14, 7))],
-        configs: &["CONFIG_SMB_SERVER"],
-        required_module: Some("ksmbd"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-38502",
-        desc: "BPF cgroup local storage OOB (LPE)",
-        branches: &[
-            ((5, 9, 0), (5, 15, 192)),
-            ((5, 16, 0), (6, 1, 151)),
-            ((6, 2, 0), (6, 6, 105)),
-            ((6, 7, 0), (6, 12, 46)),
-            ((6, 13, 0), (6, 16, 1)),
-        ],
-        configs: &["CONFIG_BPF_SYSCALL"],
-        required_module: None,
-        gates: &[("unprivileged BPF", |s| unprivileged_bpf(s))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: Some(("6.1", 6, 1, 176)),
-    },
-    Cve {
-        id: "CVE-2025-38352",
-        desc: "POSIX CPU timers TOCTOU (LPE)",
-        branches: &[
-            ((2, 6, 36), (5, 4, 295)),
-            ((5, 5, 0), (5, 10, 239)),
-            ((5, 11, 0), (5, 15, 186)),
-            ((6, 2, 0), (6, 6, 94)),
-            ((6, 15, 0), (6, 15, 3)),
-        ],
-        configs: &["CONFIG_POSIX_TIMERS"],
-        required_module: None,
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-21836",
-        desc: "io_uring/kbuf buffer-list reuse UAF (LPE)",
-        branches: &[((5, 19, 0), (6, 13, 4))],
-        configs: &["CONFIG_IO_URING"],
-        required_module: Some("io-uring"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-13350",
-        desc: "AF_UNIX UAF — Ubuntu legacy GC stack",
-        branches: &[], // Ubuntu-specific; handled entirely via gate
-        configs: &["CONFIG_UNIX"],
-        required_module: None,
-        gates: &[("Ubuntu 6.8.0-56.58..-84.84", |s| {
-            Some(is_ubuntu_af_unix_vulnerable(s))
-        })],
-        ubuntu_fixed_abi: Some(84),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-21702",
-        desc: "sch_htb/qdisc OOB (LPE)",
-        branches: &[((4, 0, 0), (6, 6, 999))],
-        configs: &["CONFIG_NET_SCH_HTB", "CONFIG_NET_SCH_HFSC"],
-        required_module: Some("sch-htb"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-21692",
-        desc: "ets qdisc OOB indexing (LPE)",
-        branches: &[((4, 0, 0), (6, 6, 999))],
-        configs: &["CONFIG_NET_SCH_ETS"],
-        required_module: Some("sch-ets"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-37749",
-        desc: "ppp_sync_txmung OOB read (LPE)",
-        branches: &[((4, 0, 0), (6, 15, 0))],
-        configs: &["CONFIG_PPP"],
-        required_module: Some("ppp-generic"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2025-38204",
-        desc: "Linux kernel privilege escalation (2025)",
-        branches: &[((5, 4, 0), (6, 15, 0))],
-        configs: &[],
-        required_module: None,
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-    // -----------------------------------------------------------------------
-    // 2026 — actively exploited / high-impact
-    // -----------------------------------------------------------------------
-    Cve {
-        id: "CVE-2026-31431",
-        desc: "Copy Fail — algif_aead AF_ALG LPE",
-        branches: &[((4, 14, 0), (6, 14, 0))],
-        configs: &["CONFIG_CRYPTO_USER_API_AEAD"],
-        required_module: Some("algif-aead"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: Some(60),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-43284",
-        desc: "Dirty Frag pt.1 — XFRM page-cache write",
-        branches: &[((4, 14, 0), (6, 15, 0))],
-        configs: &["CONFIG_XFRM", "CONFIG_INET_ESP"],
-        required_module: Some("esp4"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(61),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-43500",
-        desc: "Dirty Frag pt.2 — chained with 43284",
-        branches: &[((4, 14, 0), (6, 15, 0))],
-        configs: &["CONFIG_XFRM"],
-        required_module: Some("esp4"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(61),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-46300",
-        desc: "Fragnesia — XFRM ESP-in-TCP LPE",
-        branches: &[((4, 14, 0), (6, 16, 0))],
-        configs: &["CONFIG_XFRM", "CONFIG_INET_ESP"],
-        required_module: Some("esp4"),
-        gates: &[("none-required", |_| Some(true))],
-        ubuntu_fixed_abi: Some(62),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-43503",
-        desc: "DirtyClone — page-cache write LPE",
-        branches: &[
-            ((3, 9, 0), (5, 10, 257)),
-            ((5, 11, 0), (5, 15, 208)),
-        ],
-        configs: &["CONFIG_XFRM"],
-        required_module: Some("esp4"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: Some(181),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-46333",
-        desc: "ptrace get_dumpable() LPE + credential disclosure",
-        branches: &[((4, 10, 0), (6, 16, 0))],
-        configs: &["CONFIG_CHECKPOINT_RESTORE"],
-        required_module: None,
-        gates: &[("yama ptrace_scope <= 1", |s| yama_ptrace_scope_le1(s))],
-        ubuntu_fixed_abi: Some(63),
-        debian_fixed_version: None,
-    },
-    Cve {
-        id: "CVE-2026-23111",
-        desc: "nf_tables inverted element activity check (LPE)",
-        branches: &[((6, 0, 0), (6, 999, 999))],
-        configs: &["CONFIG_NF_TABLES"],
-        required_module: Some("nf-tables"),
-        gates: &[("unprivileged userns", |s| s.userns)],
-        ubuntu_fixed_abi: None,
-        debian_fixed_version: None,
-    },
-];
-
-fn check_cve(r: &mut Report, state: &KernelState) {
-    let Some(v) = state.parsed else {
-        r.add(
-        	Level::Warn,
-        	"Kernel",
-        	"cve",
-            "cannot parse version, skipping"
-        );
-        return;
     };
 
-    let mut confirmed = 0usize;
-    let mut uncertain = 0usize;
+    let mut modules: Vec<String> = Vec::new();
 
-    for cve in CVES {
-        // ----- Gate 1: version -----
-        let version_match = if cve.branches.is_empty() {
-            true
-        } else {
-            cve.branches.iter().any(|((a, b, c), (x, y, z))| {
-                v >= (*a, *b, *c) && v < (*x, *y, *z)
-            })
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let name = match parts.next() {
+            Some(name) => name,
+            None => continue,
         };
-        if !version_match { continue; }
-
-        // ----- Gate 2: distro backport -----
-        if distro_backport_closed(state, cve) {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — distro patch confirmed (ABI/package)", cve.id, cve.desc)
-            );
-            continue;
-        }
-
-        // ----- Gate 3: config -----
-        let mut cfg_closed: Vec<&str> = Vec::new();
-        let mut cfg_unknown: Vec<&str> = Vec::new();
-        for cfg in cve.configs {
-            match config_enabled(state, cfg) {
-                Some(true) => {}
-                Some(false) => cfg_closed.push(cfg),
-                None => cfg_unknown.push(cfg),
-            }
-        }
-        if !cfg_closed.is_empty() {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — version match but code not compiled ({})", cve.id, cve.desc, cfg_closed.join(","))
-            );
-            continue;
-        }
-
-        // ----- Gate 4a: module loaded -----
-        let mut module_missing: Vec<&str> = Vec::new();
-        let mut module_unknown = false;
-        if let Some(req) = cve.required_module {
-            match module_loaded(state, req) {
-                Some(false) => module_missing.push(req),
-                None => module_unknown = true,
-                Some(true) => {}
-            }
-        }
-        if !module_missing.is_empty() {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — version match but required module not loaded ({})", cve.id, cve.desc, module_missing.join(","))
-            );
-            continue;
-        }
-
-        // ----- Gate 4b: runtime reachability -----
-        let mut reach_closed: Vec<&str> = Vec::new();
-        let mut reach_unknown: Vec<&str> = Vec::new();
-        for (desc, gate) in cve.gates {
-            match gate(state) {
-                Some(true) => {}
-                Some(false) => reach_closed.push(desc),
-                None => reach_unknown.push(desc),
-            }
-        }
-        if !reach_closed.is_empty() {
-            r.add(
-            	Level::Ok,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — runtime gate closed ({})", cve.id, cve.desc, reach_closed.join(","))
-            );
-            continue;
-        }
-
-        // ----- Verdict -----
-        let mut unknown: Vec<&str> = cfg_unknown.into_iter()
-            .chain(reach_unknown)
-            .collect();
-        if module_unknown {
-            unknown.push("module state unknown");
-        }
-
-        if unknown.is_empty() {
-            r.add(
-            	Level::Fail,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — CONFIRMED vulnerable on {}", cve.id, cve.desc, fmtv(v))
-            );
-            confirmed += 1;
-        } else {
-            r.add(
-            	Level::Warn,
-            	"Kernel",
-            	"cve",
-                format!("{} {} — version match, cannot verify ({})", cve.id, cve.desc, unknown.join(","))
-            );
-            uncertain += 1;
-        }
+        modules.push(name.replace('_', "-"));
     }
 
-    if confirmed == 0 && uncertain == 0 {
-        r.add(
-        	Level::Ok,
-        	"Kernel",
-        	"cve",
-            "no confirmed match in local CVE table"
-        );
-    }
-    r.add(
-    	Level::Info,
-    	"Kernel",
-    	"cve",
-        "local table is illustrative — cross-check distro CVE tracker / NVD"
+    report.info(
+        "kernel",
+        "modules",
+        format!("{} modules loaded", modules.len()),
     );
-}
 
-fn distro_backport_closed(state: &KernelState, cve: &Cve) -> bool {
-    match state.distro {
-        Distro::Ubuntu => {
-            if let (Some(fixed), Some(abi)) =
-                (cve.ubuntu_fixed_abi, ubuntu_abi(&state.release))
-            {
-                let flavour = ubuntu_flavour(&state.release);
-                let is_main = matches!(flavour.as_deref(),
-                    Some("generic") | Some("generic-64k") | None);
-                return is_main && abi >= fixed;
+    let dangerous = [
+        "algif-aead",
+        "af-alg",
+        "nf-tables",
+        "io-uring",
+        "esp4",
+        "esp6",
+        "ksmbd",
+    ];
+
+    for candidate in dangerous {
+        for module in &modules {
+            if module == candidate {
+                report.info(
+                    "kernel",
+                    "module_loaded",
+                    format!("{candidate} is loaded"),
+                );
+                break;
             }
-            false
         }
-        Distro::Debian => {
-            if let (Some((series, up, rev)), Some((cur_up, cur_rev))) =
-                (cve.debian_fixed_version, debian_pkg_tuple(&state.release))
-            {
-                if series_matches(series, &state.release) {
-                    return (cur_up, cur_rev) >= (up, rev);
-                }
-            }
-            false
-        }
-        Distro::Other => false,
     }
 }
 
-fn check_selftests(r: &mut Report) {
-    for p in ["/usr/lib/kselftest", "/usr/libexec/kselftest",
-              "/usr/lib/linux-tools/kselftest"] {
-        if Path::new(p).is_dir() {
-            r.add(
-            	Level::Info,
-            	"Kernel",
-            	"selftests",
-                format!("present at {p}")
+fn check_initramfs(release: &str, report: &mut Report) {
+    let candidates = [
+        format!("/boot/initramfs-{release}.img"),
+        format!("/boot/initrd.img-{release}"),
+        format!("/boot/initrd-{release}"),
+    ];
+
+    for candidate in &candidates {
+        if Path::new(candidate).is_file() {
+            report.clean(
+                "kernel",
+                "initramfs",
+                format!("image found at {candidate}"),
             );
             return;
         }
     }
-    r.add(
-    	Level::Info,
-    	"Kernel",
-    	"selftests",
-        "not installed (dev-only; use in-tree ./tools/testing/selftests/run_kselftest.sh and ./tools/testing/kunit/kunit.py run)"
+
+    report.suspected(
+        Severity::High,
+        "kernel",
+        "initramfs",
+        format!("no initramfs image found for {release}"),
     );
 }
 
-fn parse_kver(s: &str) -> Option<(u32, u32, u32)> {
-    let base = s.split('-').next()?;
-    let mut it = base.split('.').map(|x| x.parse::<u32>().ok());
-    Some((it.next()??, it.next()??, it.next()??))
-}
+fn check_grub(release: &str, report: &mut Report) {
+    let candidates = [
+        "/boot/grub/grub.cfg",
+        "/boot/grub2/grub.cfg",
+        "/etc/grub2.cfg",
+    ];
 
-fn fmtv(v: (u32, u32, u32)) -> String {
-    format!("{}.{}.{}", v.0, v.1, v.2)
-}
+    for candidate in candidates {
+        let text = match fs::read_to_string(candidate) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
 
-fn load_config(release: &str) -> Option<(HashMap<String, String>, PathBuf)> {
-    let boot = PathBuf::from(format!("/boot/config-{release}"));
-    if let Ok(text) = fs::read_to_string(&boot) {
-        return Some((parse_config(&text), boot));
+        if text.contains(release) {
+            report.clean(
+                "kernel",
+                "grub",
+                format!("{release} is referenced in {candidate}"),
+            );
+        } else {
+            report.suspected(
+                Severity::Medium,
+                "kernel",
+                "grub",
+                format!("{release} is not referenced in {candidate}"),
+            );
+        }
+        return;
     }
-    if Path::new("/proc/config.gz").exists() {
-        for (cmd, args) in [
-            ("zcat", vec!["/proc/config.gz"]),
-            ("gzip", vec!["-dc", "/proc/config.gz"]),
-        ] {
-            if let Ok(out) = Command::new(cmd).args(&args).output() {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    return Some((parse_config(&text),
-                                 PathBuf::from("/proc/config.gz")));
-                }
+
+    report.info(
+        "kernel",
+        "grub",
+        "GRUB configuration was not found in standard locations",
+    );
+}
+
+fn check_dmesg(report: &mut Report) {
+    let output = match Command::new("dmesg").arg("-T").output() {
+        Ok(output) => output,
+        Err(_) => {
+            report.inaccessible("kernel", "dmesg", "unable to execute dmesg");
+            return;
+        }
+    };
+
+    if output.status.success() == false {
+        report.inaccessible(
+            "kernel",
+            "dmesg",
+            "kernel log access denied; check permissions or dmesg_restrict",
+        );
+        return;
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let patterns = [
+        "Kernel panic",
+        "Call Trace",
+        "BUG:",
+        "Oops",
+        "general protection fault",
+        "WARNING:",
+        "UBSAN:",
+        "KASAN:",
+        "refcount_t: underflow",
+        "refcount_t: saturated",
+    ];
+
+    let mut hits: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        for pattern in patterns {
+            if line.contains(pattern) {
+                hits.push(line.trim().to_string());
+                break;
             }
         }
+        if hits.len() >= 5 {
+            break;
+        }
     }
-    let modcfg = PathBuf::from(format!("/usr/lib/modules/{release}/config"));
-    if let Ok(text) = fs::read_to_string(&modcfg) {
-        return Some((parse_config(&text), modcfg));
+
+    if hits.is_empty() {
+        report.clean(
+            "kernel",
+            "dmesg",
+            "no kernel fault or diagnostic patterns detected",
+        );
+        return;
     }
-    None
+
+    report.suspected(
+        Severity::High,
+        "kernel",
+        "dmesg",
+        format!(
+            "{} diagnostic entries detected: {}",
+            hits.len(),
+            hits.join(" | ")
+        ),
+    );
 }
 
-fn parse_config(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            if l.is_empty() || l.starts_with('#') { return None; }
-            let (k, v) = l.split_once('=')?;
-            Some((k.to_string(), v.trim_matches('"').to_string()))
-        })
-        .collect()
+fn check_tainted(report: &mut Report) {
+    let text = match fs::read_to_string("/proc/sys/kernel/tainted") {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+
+    let value = match text.trim().parse::<u64>() {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+
+    if value == 0 {
+        report.clean("kernel", "tainted", "0 (clean)");
+        return;
+    }
+
+    let mut decoded: Vec<&str> = Vec::new();
+
+    for (index, flag) in TAINT_FLAGS.iter().enumerate() {
+        let bit = 1u64 << index;
+        if (value & bit) != 0 {
+            decoded.push(flag);
+        }
+    }
+
+    let severity = if (value & (1u64 << 7)) != 0 {
+        Severity::High
+    } else {
+        Severity::Medium
+    };
+
+    report.suspected(
+        severity,
+        "kernel",
+        "tainted",
+        format!("0x{value:x} [{}]", decoded.join(", ")),
+    );
 }
 
-fn config_enabled(state: &KernelState, key: &str) -> Option<bool> {
-    state.config.as_ref().map(|c| {
-        matches!(c.get(key).map(|s| s.as_str()), Some("y") | Some("m"))
-    })
+fn check_hardware(report: &mut Report) {
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        let mut total = String::new();
+        let mut available = String::new();
+
+        for line in text.lines() {
+            if line.starts_with("MemTotal:") {
+                total = line.trim().to_string();
+            }
+            if line.starts_with("MemAvailable:") {
+                available = line.trim().to_string();
+            }
+        }
+
+        report.info("kernel", "meminfo", format!("{total} | {available}"));
+    }
+
+    check_thermal(report);
+    check_power_supply(report);
+}
+
+fn check_thermal(report: &mut Report) {
+    let directory = Path::new("/sys/class/thermal");
+
+    if directory.is_dir() == false {
+        return;
+    }
+
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+
+    let mut maximum = 0.0f32;
+    let mut hot: Vec<String> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        if name.starts_with("thermal_zone") == false {
+            continue;
+        }
+
+        let text = match fs::read_to_string(entry.path().join("temp")) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+
+        let millidegrees = match text.trim().parse::<f32>() {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+
+        let celsius = millidegrees / 1000.0;
+
+        if celsius > maximum {
+            maximum = celsius;
+        }
+
+        if celsius >= 90.0 {
+            hot.push(format!("{name}={celsius:.1}C"));
+        }
+    }
+
+    if hot.is_empty() {
+        report.clean(
+            "kernel",
+            "thermal",
+            format!("maximum temperature {maximum:.1}C"),
+        );
+    } else {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "thermal",
+            format!("hot zones: {}", hot.join(", ")),
+        );
+    }
+}
+
+fn check_power_supply(report: &mut Report) {
+    let directory = Path::new("/sys/class/power_supply");
+
+    if directory.is_dir() == false {
+        return;
+    }
+
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = match fs::read_to_string(entry.path().join("status")) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        report.info("kernel", "power", format!("{name}: {}", text.trim()));
+    }
 }
 
 fn read_sysctl(path: &str) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    let text = fs::read_to_string(path).ok()?;
+    return Some(text.trim().to_string());
 }
 
-fn module_loaded(state: &KernelState, name: &str) -> Option<bool> {
-    state.loaded_modules.as_ref()
-        .map(|mods| mods.iter().any(|m| m == name))
+fn check_attack_surface(report: &mut Report) {
+    check_userns(report);
+    check_bpf(report);
+    check_perf(report);
+    check_kptr(report);
+    check_ptrace(report);
+    check_aslr(report);
+    check_mmap_min_addr(report);
+    check_io_uring(report);
+    check_kexec(report);
+    check_userfaultfd(report);
+    check_filesystem_protections(report);
+}
+
+fn check_userns(report: &mut Report) {
+    match unprivileged_userns_enabled() {
+        Some(true) => {
+            report.suspected(
+                Severity::Medium,
+                "kernel",
+                "userns",
+                "unprivileged user namespaces are enabled; broad privilege-escalation surface",
+            );
+        }
+        Some(false) => {
+            report.clean(
+                "kernel",
+                "userns",
+                "unprivileged user namespaces are disabled",
+            );
+        }
+        None => {
+            report.inaccessible(
+                "kernel",
+                "userns",
+                "user namespace state is unknown",
+            );
+        }
+    }
+}
+
+fn check_bpf(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/unprivileged_bpf_disabled") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "bpf",
+            "unprivileged BPF is enabled",
+        );
+    } else {
+        report.clean(
+            "kernel",
+            "bpf",
+            format!("unprivileged_bpf_disabled={value}"),
+        );
+    }
+}
+
+fn check_perf(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/perf_event_paranoid") {
+        Some(value) => value,
+        None => return,
+    };
+
+    let number = match value.parse::<i32>() {
+        Ok(number) => number,
+        Err(_) => return,
+    };
+
+    if number < 2 {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "perf",
+            format!("perf_event_paranoid={number}"),
+        );
+    } else {
+        report.clean(
+            "kernel",
+            "perf",
+            format!("perf_event_paranoid={number}"),
+        );
+    }
+}
+
+fn check_kptr(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/kptr_restrict") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "kptr_restrict",
+            "kernel pointers are exposed; KASLR bypass",
+        );
+    }
+}
+
+fn check_ptrace(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/yama/ptrace_scope") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "ptrace",
+            "yama ptrace_scope=0; any process can ptrace another",
+        );
+    }
+}
+
+fn check_aslr(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/randomize_va_space") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.suspected(
+            Severity::High,
+            "kernel",
+            "aslr",
+            "ASLR is disabled",
+        );
+    } else {
+        report.clean(
+            "kernel",
+            "aslr",
+            format!("randomize_va_space={value}"),
+        );
+    }
+}
+
+fn check_mmap_min_addr(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/vm/mmap_min_addr") {
+        Some(value) => value,
+        None => return,
+    };
+
+    let number = match value.parse::<u64>() {
+        Ok(number) => number,
+        Err(_) => return,
+    };
+
+    if number == 0 {
+        report.suspected(
+            Severity::High,
+            "kernel",
+            "mmap_min_addr",
+            "0; NULL-dereference privilege escalation is possible",
+        );
+    }
+}
+
+fn check_io_uring(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/io_uring_disabled") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.info("kernel", "io_uring", "io_uring is enabled");
+    } else {
+        report.clean(
+            "kernel",
+            "io_uring",
+            format!("io_uring_disabled={value}"),
+        );
+    }
+}
+
+fn check_kexec(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/kexec_load_disabled") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "0" {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "kexec",
+            "kexec_load_disabled=0; kexec attack surface is open",
+        );
+    }
+}
+
+fn check_userfaultfd(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/vm/unprivileged_userfaultfd") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "1" {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "userfaultfd",
+            "unprivileged userfaultfd is enabled",
+        );
+    }
+}
+
+fn check_filesystem_protections(report: &mut Report) {
+    let checks = [
+        ("/proc/sys/fs/protected_symlinks", "1"),
+        ("/proc/sys/fs/protected_hardlinks", "1"),
+        ("/proc/sys/fs/protected_fifos", "2"),
+        ("/proc/sys/fs/protected_regular", "2"),
+    ];
+
+    let mut good = 0usize;
+    let mut total = 0usize;
+
+    for item in checks {
+        total += 1;
+        let value = match read_sysctl(item.0) {
+            Some(value) => value,
+            None => continue,
+        };
+        if value == item.1 {
+            good += 1;
+        }
+    }
+
+    if total == 0 {
+        return;
+    }
+
+    if good == total {
+        report.clean(
+            "kernel",
+            "fs_protected",
+            format!("{good}/{total} filesystem guards are enabled"),
+        );
+    } else {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "fs_protected",
+            format!("{good}/{total} filesystem guards are enabled"),
+        );
+    }
+}
+
+fn check_cpu_mitigations(report: &mut Report) {
+    let directory = Path::new("/sys/devices/system/cpu/vulnerabilities");
+
+    if directory.is_dir() == false {
+        report.info("kernel", "cpu_mitigations", "sysfs entry is not present");
+        return;
+    }
+
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = match fs::read_to_string(entry.path()) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+
+        let value = text.trim();
+
+        let severity = if value.contains("Vulnerable") {
+            Severity::High
+        } else if value.contains("Unknown") {
+            Severity::Medium
+        } else {
+            Severity::Info
+        };
+
+        if severity == Severity::Info {
+            report.clean("kernel", "cpu_mitig", format!("{name}: {value}"));
+        } else {
+            report.suspected(
+                severity,
+                "kernel",
+                "cpu_mitig",
+                format!("{name}: {value}"),
+            );
+        }
+    }
+}
+
+fn check_kernel_mitigations(report: &mut Report) {
+    check_lockdown(report);
+    check_module_signing(report);
+    check_modules_disabled(report);
+    check_kallsyms(report);
+    check_init_on_alloc(report);
+}
+
+fn check_lockdown(report: &mut Report) {
+    let text = match fs::read_to_string("/sys/kernel/security/lockdown") {
+        Ok(text) => text,
+        Err(_) => {
+            report.info("kernel", "lockdown", "not available");
+            return;
+        }
+    };
+
+    let value = text.trim();
+
+    if value.contains("[confidentiality]") {
+        report.clean("kernel", "lockdown", "confidentiality");
+    } else if value.contains("[integrity]") {
+        report.clean("kernel", "lockdown", "integrity");
+    } else if value.contains("[none]") {
+        report.info("kernel", "lockdown", "none");
+    } else {
+        report.info("kernel", "lockdown", value);
+    }
+}
+
+fn check_module_signing(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/module_sig_enforce") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "1" {
+        report.clean("kernel", "module_sig", "enforced");
+    } else {
+        report.suspected(
+            Severity::Medium,
+            "kernel",
+            "module_sig",
+            format!("enforced={value}"),
+        );
+    }
+}
+
+fn check_modules_disabled(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/modules_disabled") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "1" {
+        report.clean(
+            "kernel",
+            "modules_disabled",
+            "1; modules cannot be loaded",
+        );
+    }
+}
+
+fn check_kallsyms(report: &mut Report) {
+    let text = match fs::read_to_string("/proc/kallsyms") {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+
+    let mut readable = false;
+
+    for line in text.lines().take(50) {
+        let mut parts = line.split_whitespace();
+        let address = match parts.next() {
+            Some(address) => address,
+            None => continue,
+        };
+
+        if address.len() > 8 && address != "0000000000000000" {
+            readable = true;
+            break;
+        }
+    }
+
+    if readable {
+        report.info(
+            "kernel",
+            "kaslr",
+            "kernel addresses are readable; kptr_restrict permits it",
+        );
+    } else {
+        report.clean(
+            "kernel",
+            "kaslr",
+            "kallsyms addresses are hidden",
+        );
+    }
+}
+
+fn check_init_on_alloc(report: &mut Report) {
+    let value = match read_sysctl("/proc/sys/kernel/init_on_alloc") {
+        Some(value) => value,
+        None => return,
+    };
+
+    if value == "1" {
+        report.clean("kernel", "init_on_alloc", value);
+    } else {
+        report.info("kernel", "init_on_alloc", value);
+    }
+}
+
+fn check_backport(context: &ScanContext, release: &str, report: &mut Report) {
+    match context.distro {
+        Distro::Ubuntu => {
+            if let Some(abi) = ubuntu_abi(release) {
+                report.info(
+                    "kernel",
+                    "ubuntu_abi",
+                    format!("kernel ABI {abi}"),
+                );
+            }
+            if Path::new("/var/run/reboot-required").exists() {
+                report.suspected(
+                    Severity::Medium,
+                    "kernel",
+                    "reboot_required",
+                    "an update is installed but a reboot has not happened",
+                );
+            }
+        }
+        Distro::Debian => {
+            let package = format!("linux-image-{release}");
+            if let Some(version) = debian_package_version(&package) {
+                report.info(
+                    "kernel",
+                    "debian_package",
+                    format!("{package} = {version}"),
+                );
+            }
+            if Path::new("/var/run/reboot-required").exists() {
+                report.suspected(
+                    Severity::Medium,
+                    "kernel",
+                    "reboot_required",
+                    "an update is installed but a reboot has not happened",
+                );
+            }
+        }
+        Distro::Fedora => {
+            report.info(
+                "kernel",
+                "backport",
+                "verify against the Fedora security tracker",
+            );
+        }
+        Distro::Arch => {
+            report.info(
+                "kernel",
+                "backport",
+                "verify against the Arch security tracker",
+            );
+        }
+        Distro::Other => {
+            report.info(
+                "kernel",
+                "backport",
+                "unknown distribution; consult the vendor security tracker",
+            );
+        }
+    }
+}
+
+fn check_cves(
+    context: &ScanContext,
+    release: &str,
+    config: &Option<HashMap<String, String>>,
+    report: &mut Report,
+) {
+    let version = match parse_kernel_version(release) {
+        Some(version) => version,
+        None => {
+            report.suspected(
+                Severity::Medium,
+                "kernel",
+                "cve",
+                "cannot parse kernel version; CVE matching skipped",
+            );
+            return;
+        }
+    };
+
+    let modules = loaded_modules();
+    let (base_patch, base_patch_reason) =
+        validation::vendor_patch_state(context, "linux-kernel");
+
+    let mut affected = 0usize;
+    let mut open = 0usize;
+
+    for cve in cvedb::KERNEL_CVES {
+        if cve.affects(version) == false {
+            continue;
+        }
+
+        affected += 1;
+
+        let mut reachability = Reachability::Reachable;
+        let mut reason = String::from("no additional exposure gate applies");
+
+        if let Some(key) = cve.config {
+            match config_enabled(config, key) {
+                Some(false) => {
+                    reachability = Reachability::NotReachable;
+                    reason = format!("{key} is not compiled into this kernel");
+                }
+                None => {
+                    reachability = Reachability::Unknown;
+                    reason = format!("{key} state is unknown because the config is unavailable");
+                }
+                Some(true) => {
+                    reason = format!("{key} is compiled in");
+                }
+            }
+        }
+
+        if reachability != Reachability::NotReachable {
+            if let Some(module_name) = cve.module_name {
+                match module_loaded(&modules, module_name) {
+                    Some(false) => {
+                        reachability = Reachability::NotReachable;
+                        reason = format!("{module_name} is not loaded");
+                    }
+                    None => {
+                        if reachability != Reachability::Unknown {
+                            reachability = Reachability::Unknown;
+                        }
+                        reason = format!("{reason}; {module_name} module state is unknown");
+                    }
+                    Some(true) => {
+                        reason = format!("{reason}; {module_name} is loaded");
+                    }
+                }
+            }
+        }
+
+        if reachability != Reachability::NotReachable {
+            let (gate_state, gate_reason) = validation::evaluate_gate(cve.gate);
+            match gate_state {
+                Reachability::NotReachable => {
+                    reachability = Reachability::NotReachable;
+                    reason = gate_reason;
+                }
+                Reachability::Unknown => {
+                    if reachability != Reachability::Unknown {
+                        reachability = Reachability::Unknown;
+                    }
+                    reason = format!("{reason}; {gate_reason}");
+                }
+                Reachability::Reachable => {
+                    reason = format!("{reason}; {gate_reason}");
+                }
+            }
+        }
+
+        let poc = validation::poc_for_gate(cve.gate);
+        let verdict = match cvedb::emit_kernel_cve(
+            report,
+            "kernel",
+            cve,
+            version,
+            format!("uname release {release}"),
+            reachability,
+            reason,
+            base_patch,
+            base_patch_reason.clone(),
+            &poc,
+            "Apply the vendor kernel update and confirm the advisory covers this CVE",
+        ) {
+            Some(verdict) => verdict,
+            None => continue,
+        };
+
+        match verdict {
+            validation::Verdict::Confirmed => {
+                open += 1;
+            }
+            validation::Verdict::Suspected => {
+                open += 1;
+            }
+            validation::Verdict::Unverified => {
+                open += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if affected == 0 {
+        report.clean(
+            "kernel",
+            "cve",
+            "no release match in the local CVE table",
+        );
+    } else if open == 0 {
+        report.info(
+            "kernel",
+            "cve",
+            format!(
+                "{affected} version match(es) ruled out by config, module, or exposure evidence"
+            ),
+        );
+    }
+
+    report.info(
+        "kernel",
+        "cve",
+        "version matching is not exploitability validation; vendor advisories decide backports",
+    );
+}
+
+fn check_selftests(report: &mut Report) {
+    let candidates = [
+        "/usr/lib/kselftest",
+        "/usr/libexec/kselftest",
+        "/usr/lib/linux-tools/kselftest",
+    ];
+
+    for candidate in candidates {
+        if Path::new(candidate).is_dir() {
+            report.info("kernel", "selftests", format!("present at {candidate}"));
+            return;
+        }
+    }
+
+    report.info(
+        "kernel",
+        "selftests",
+        "not installed; only useful for kernel developers",
+    );
+}
+
+fn load_kernel_config(release: &str) -> Option<HashMap<String, String>> {
+    let boot_path = PathBuf::from(format!("/boot/config-{release}"));
+    if let Ok(text) = fs::read_to_string(&boot_path) {
+        return Some(parse_kernel_config(&text));
+    }
+
+    if Path::new("/proc/config.gz").exists() {
+        if let Ok(output) = Command::new("gzip")
+            .args(["-dc", "/proc/config.gz"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return Some(parse_kernel_config(&text));
+            }
+        }
+    }
+
+    let module_path = PathBuf::from(format!("/usr/lib/modules/{release}/config"));
+    if let Ok(text) = fs::read_to_string(&module_path) {
+        return Some(parse_kernel_config(&text));
+    }
+
+    return None;
+}
+
+fn parse_kernel_config(text: &str) -> HashMap<String, String> {
+    let mut config: HashMap<String, String> = HashMap::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        let pair = match trimmed.split_once('=') {
+            Some(pair) => pair,
+            None => continue,
+        };
+
+        let key = pair.0.to_string();
+        let value = pair.1.trim_matches('"').to_string();
+        config.insert(key, value);
+    }
+
+    return config;
+}
+
+fn config_enabled(
+    config: &Option<HashMap<String, String>>,
+    key: &str,
+) -> Option<bool> {
+    let config = match config {
+        Some(config) => config,
+        None => return None,
+    };
+
+    let value = match config.get(key) {
+        Some(value) => value,
+        None => return Some(false),
+    };
+
+    if value == "y" {
+        return Some(true);
+    }
+    if value == "m" {
+        return Some(true);
+    }
+    return Some(false);
+}
+
+fn loaded_modules() -> Option<Vec<String>> {
+    let text = fs::read_to_string("/proc/modules").ok()?;
+    let mut modules = Vec::new();
+
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let name = match parts.next() {
+            Some(name) => name,
+            None => continue,
+        };
+        modules.push(name.replace('_', "-"));
+    }
+
+    return Some(modules);
+}
+
+fn module_loaded(modules: &Option<Vec<String>>, name: &str) -> Option<bool> {
+    let modules = match modules {
+        Some(modules) => modules,
+        None => return None,
+    };
+
+    for module in modules {
+        if module == name {
+            return Some(true);
+        }
+    }
+
+    return Some(false);
 }
 
 fn unprivileged_userns_enabled() -> Option<bool> {
-    if let Some(v) = read_sysctl(
-        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-    {
-        if v == "1" { return Some(false); }
+    if let Some(value) = read_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
+        if value == "1" {
+            return Some(false);
+        }
     }
-    if let Some(v) = read_sysctl(
-        "/proc/sys/kernel/unprivileged_userns_clone")
-    {
-        return Some(v == "1");
-    }
-    if let Some(v) = read_sysctl("/proc/sys/user/max_user_namespaces") {
-        return Some(v.parse::<u64>().map(|n| n > 0).unwrap_or(false));
-    }
-    None
-}
 
-fn unprivileged_bpf(state: &KernelState) -> Option<bool> {
-    read_sysctl("/proc/sys/kernel/unprivileged_bpf_disabled")
-        .map(|v| v == "0")
-        .or_else(|| {
-            config_enabled(state, "CONFIG_BPF_UNPRIV_DEFAULT_OFF")
-                .map(|off| !off)
-        })
-}
-
-fn yama_ptrace_scope_le1(state: &KernelState) -> Option<bool> {
-    match read_sysctl("/proc/sys/kernel/yama/ptrace_scope") {
-        Some(v) => v.parse::<u32>().ok().map(|n| n <= 1),
-        None => match config_enabled(state, "CONFIG_SECURITY_YAMA") {
-            Some(false) => Some(true),
-            _ => None,
-        },
+    if let Some(value) = read_sysctl("/proc/sys/kernel/unprivileged_userns_clone") {
+        if value == "1" {
+            return Some(true);
+        }
+        return Some(false);
     }
-}
 
-fn is_ubuntu_af_unix_vulnerable(state: &KernelState) -> bool {
-    if state.distro != Distro::Ubuntu { return false; }
-    // Ubuntu 6.8.0-56.58 through 6.8.0-84.84 (exclusive of fix)
-    let Some(abi) = ubuntu_abi(&state.release) else { return false; };
-    let flavour = ubuntu_flavour(&state.release);
-    if !matches!(flavour.as_deref(), Some("generic") | Some("generic-64k")) {
-        return false;
+    if let Some(value) = read_sysctl("/proc/sys/user/max_user_namespaces") {
+        let parsed = value.parse::<u64>();
+        match parsed {
+            Ok(number) => {
+                if number > 0 {
+                    return Some(true);
+                }
+                return Some(false);
+            }
+            Err(_) => return None,
+        }
     }
-    abi >= 56 && abi < 84
-}
 
-fn pkexec_vulnerable() -> bool {
-    let p = "/usr/bin/pkexec";
-    if !Path::new(p).exists() { return false; }
-    if let Ok(meta) = fs::metadata(p) {
-        use std::os::unix::fs::PermissionsExt;
-        return meta.permissions().mode() & 0o4000 != 0;
-    }
-    false
+    return None;
 }
-
-// ----- Ubuntu ABI / flavour -----
 
 fn ubuntu_abi(release: &str) -> Option<u32> {
-    let core = release.split('-').nth(1)?;
-    core.parse::<u32>().ok()
+    let mut parts = release.split('-');
+    let _kernel = parts.next()?;
+    let abi = parts.next()?;
+    return abi.parse::<u32>().ok();
 }
 
-fn ubuntu_flavour(release: &str) -> Option<String> {
-    release.split('-').nth(2).map(|s| s.to_string())
-}
-
-// ----- Debian package version -----
-
-fn dpkg_version(pkg: &str) -> Result<String, ()> {
-    let out = Command::new("dpkg-query")
-        .args(["-W", "-f=${Version}", pkg])
+fn debian_package_version(package: &str) -> Option<String> {
+    let output = Command::new("dpkg-query")
+        .args(["-W", "-f=${Version}", package])
         .output()
-        .map_err(|_| ())?;
-    if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() { Err(()) } else { Ok(s) }
-    } else {
-        Err(())
+        .ok()?;
+
+    if output.status.success() == false {
+        return None;
     }
+
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        return None;
+    }
+
+    return Some(version);
 }
 
-fn debian_base_version(release: &str) -> Option<String> {
-    let (maj, min, _) = parse_kver(release)?;
-    Some(format!("{maj}.{min}"))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn debian_pkg_tuple(release: &str) -> Option<((u32, u32, u32), u32)> {
-    let pkg = format!("linux-image-{}", release);
-    let ver = dpkg_version(&pkg).ok()?;
-    let (upstream, deb_rev) = ver.split_once('-')?;
-    let mut it = upstream.split('.');
-    let maj = it.next()?.parse::<u32>().ok()?;
-    let min = it.next()?.parse::<u32>().ok()?;
-    let patch = it.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
-    let rev = deb_rev.split('.').next()?.parse::<u32>().ok()?;
-    Some(((maj, min, patch), rev))
-}
+    #[test]
+    fn parse_release() {
+        let version = parse_kernel_version("6.8.0-56-generic").unwrap();
+        assert_eq!(version.major, 6);
+        assert_eq!(version.minor, 8);
+    }
 
-fn series_matches(series: &str, release: &str) -> bool {
-    release.starts_with(series)
+    #[test]
+    fn lts_detection() {
+        assert!(is_lts_series(6, 1));
+        assert!(is_lts_series(5, 15));
+        assert!(!is_lts_series(6, 7));
+    }
+
+    #[test]
+    fn config_parsing_and_gating() {
+        let config = parse_kernel_config("CONFIG_FOO=y\n# CONFIG_BAR is not set\nCONFIG_BAZ=m\n");
+        assert_eq!(config.get("CONFIG_FOO").map(|v| v.as_str()), Some("y"));
+        let wrapped = Some(config);
+        assert_eq!(config_enabled(&wrapped, "CONFIG_FOO"), Some(true));
+        assert_eq!(config_enabled(&wrapped, "CONFIG_BAZ"), Some(true));
+        assert_eq!(config_enabled(&wrapped, "CONFIG_MISSING"), Some(false));
+        assert_eq!(config_enabled(&None, "CONFIG_FOO"), None);
+    }
+
+    #[test]
+    fn ubuntu_abi_parsing() {
+        assert_eq!(ubuntu_abi("6.8.0-56-generic"), Some(56));
+        assert_eq!(ubuntu_abi("6.8.0"), None);
+    }
+
+    #[test]
+    fn run_does_not_panic() {
+        let context = ScanContext::collect();
+        let mut report = Report::new();
+        run(&context, &mut report);
+        assert!(!report.is_empty());
+    }
+
 }
