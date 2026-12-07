@@ -75,8 +75,8 @@ pub fn userns() -> PocOutcome {
                     "unshare utility is not installed",
                 ),
                 ErrorKind::PermissionDenied => PocOutcome::new(
-                    PocState::Blocked,
-                    "executing unshare was denied",
+                    PocState::Unavailable,
+                    "executing unshare was denied before the namespace operation could be tested",
                 ),
                 _ => PocOutcome::new(
                     PocState::Unavailable,

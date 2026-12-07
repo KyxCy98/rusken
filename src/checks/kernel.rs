@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::cve::Version;
 use crate::engine::{Check, Distro, ScanContext};
+use crate::probe;
 use crate::report::{Report, Severity};
 use crate::validation::{self, Reachability};
 
@@ -1418,25 +1419,12 @@ fn module_loaded(modules: &Option<Vec<String>>, name: &str) -> Option<bool> {
 }
 
 fn unprivileged_userns_enabled() -> Option<bool> {
-    if let Some(value) = read_sysctl("/proc/sys/kernel/unprivileged_userns_clone") {
-        return match value.as_str() {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
-        };
+    match probe::userns_enabled() {
+        probe::Probe::Value(enabled) => return Some(enabled),
+        probe::Probe::Absent => return None,
+        probe::Probe::Denied => return None,
+        probe::Probe::Error(_) => return None,
     }
-
-    if let Some(value) = read_sysctl("/proc/sys/user/max_user_namespaces") {
-        return match value.parse::<u64>() {
-            Ok(0) => Some(false),
-            // A positive quota means namespaces can exist; it does not prove
-            // that unprivileged callers are allowed to create them.
-            Ok(_) => None,
-            Err(_) => None,
-        };
-    }
-
-    return None;
 }
 
 

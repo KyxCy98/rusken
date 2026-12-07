@@ -1,5 +1,4 @@
 use std::fmt;
-use std::io::IsTerminal;
 
 /// Severity describes the potential security impact of a finding.
 ///
@@ -162,6 +161,97 @@ impl Report {
 
     pub fn findings(&self) -> &[Finding] {
         return &self.findings;
+    }
+
+    /// Validate the consistency of every structured result before rendering.
+    /// The method is intentionally read-only: it reports invalid states rather
+    /// than silently rewriting evidence or severity.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+
+        for (index, finding) in self.findings.iter().enumerate() {
+            let position = index + 1;
+
+            if finding.category.trim().is_empty() {
+                errors.push(format!("result {position}: category is empty"));
+            }
+            if finding.title.trim().is_empty() {
+                errors.push(format!("result {position}: title is empty"));
+            }
+            if finding.id != make_id(finding.category, &finding.title) {
+                errors.push(format!("result {position}: stable identifier does not match category/title"));
+            }
+
+            match finding.outcome {
+                Outcome::Clean => {
+                    if finding.severity != Severity::Info
+                        || finding.validation != Validation::Confirmed
+                        || finding.confidence != Confidence::High
+                    {
+                        errors.push(format!(
+                            "result {position} ({}): clean outcome requires Info severity, confirmed validation, and high confidence",
+                            finding.id
+                        ));
+                    }
+                }
+                Outcome::Informational => {
+                    if finding.severity != Severity::Info
+                        || finding.validation != Validation::Unverified
+                    {
+                        errors.push(format!(
+                            "result {position} ({}): informational outcome requires Info severity and unverified validation",
+                            finding.id
+                        ));
+                    }
+                }
+                Outcome::Inaccessible => {
+                    if finding.severity != Severity::Info
+                        || finding.validation != Validation::Unverified
+                    {
+                        errors.push(format!(
+                            "result {position} ({}): inaccessible outcome requires Info severity and unverified validation",
+                            finding.id
+                        ));
+                    }
+                }
+                Outcome::Finding => {
+                    if finding.severity == Severity::Info {
+                        errors.push(format!(
+                            "result {position} ({}): a security finding cannot have Info severity",
+                            finding.id
+                        ));
+                    }
+                    match finding.validation {
+                        Validation::Confirmed if finding.confidence != Confidence::High => {
+                            errors.push(format!(
+                                "result {position} ({}): confirmed finding requires high confidence",
+                                finding.id
+                            ));
+                        }
+                        Validation::Unverified if finding.confidence != Confidence::Low => {
+                            errors.push(format!(
+                                "result {position} ({}): unverified finding requires low confidence",
+                                finding.id
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        return errors;
+    }
+
+    /// Count validation states on security findings only.
+    pub fn count_validation(&self, validation: Validation) -> usize {
+        let mut count = 0;
+        for finding in &self.findings {
+            if finding.outcome == Outcome::Finding && finding.validation == validation {
+                count += 1;
+            }
+        }
+        return count;
     }
 
     /// Record a clean inspection result.
@@ -377,72 +467,7 @@ impl Report {
     }
 
     pub fn print(&self) {
-        if self.is_empty() {
-            println!("No inspection results.");
-            return;
-        }
-
-        let use_color = std::io::stdout().is_terminal();
-        let mut current_category = "";
-
-        for finding in &self.findings {
-            if finding.category != current_category {
-                if current_category.is_empty() == false {
-                    println!();
-                }
-                println!("{}", finding.category.to_uppercase());
-                current_category = finding.category;
-            }
-
-            let tag = format!(
-                "{} / {} / {}",
-                finding.severity.label(),
-                finding.validation.label(),
-                finding.confidence.label()
-            );
-
-            if use_color {
-                println!(
-                    "\t{}[{tag}]\x1b[0m {:<30} {}",
-                    finding.severity.color(),
-                    finding.title,
-                    finding.evidence
-                );
-            } else {
-                println!(
-                    "\t[{tag}] {:<30} {}",
-                    finding.title,
-                    finding.evidence
-                );
-            }
-
-            if finding.component != finding.title {
-                println!("\t\tcomponent: {}", finding.component);
-            }
-            if finding.reason.is_empty() == false {
-                println!("\t\treason: {}", finding.reason);
-            }
-            if finding.mitigation.is_empty() == false {
-                println!("\t\tmitigation: {}", finding.mitigation);
-            }
-        }
-
-        let critical = self.count_severity(Severity::Critical);
-        let high = self.count_severity(Severity::High);
-        let medium = self.count_severity(Severity::Medium);
-        let low = self.count_severity(Severity::Low);
-        let clean = self.count_outcome(Outcome::Clean);
-        let info = self.count_outcome(Outcome::Informational);
-        let inaccessible = self.count_outcome(Outcome::Inaccessible);
-
-        println!();
-        println!("Total: {} inspection results", self.len());
-        println!(
-            "Summary: {critical} critical, {high} high, {medium} medium, {low} low"
-        );
-        println!(
-            "Coverage: {clean} clean, {info} informational, {inaccessible} inaccessible"
-        );
+        crate::logger::print_report(self);
     }
 }
 
@@ -523,6 +548,47 @@ mod tests {
         report.inaccessible("accounts", "/etc/shadow", "permission denied");
         assert_eq!(report.count_outcome(Outcome::Clean), 0);
         assert_eq!(report.count_outcome(Outcome::Inaccessible), 1);
+    }
+
+    #[test]
+    fn convenience_results_pass_report_validation() {
+        let mut report = Report::new();
+        report.clean("kernel", "release", "6.1.0");
+        report.info("kernel", "machine", "x86_64");
+        report.suspected(Severity::Medium, "mounts", "/tmp", "noexec missing");
+        report.confirmed(Severity::High, "sudo", "nopasswd", "entry found");
+        report.unverified(Severity::Low, "kernel", "version", "not readable");
+        report.inaccessible("accounts", "/etc/shadow", "permission denied");
+        assert!(report.validate().is_empty());
+    }
+
+    #[test]
+    fn inconsistent_record_is_rejected_by_report_validation() {
+        let mut report = Report::new();
+        report.record(
+            "kernel",
+            "invalid clean",
+            Severity::High,
+            Confidence::Low,
+            Validation::Unverified,
+            Outcome::Clean,
+            "kernel",
+            "evidence",
+            "reason",
+            "mitigation",
+        );
+        assert_eq!(report.validate().is_empty(), false);
+    }
+
+    #[test]
+    fn validation_counts_include_only_security_findings() {
+        let mut report = Report::new();
+        report.clean("kernel", "release", "6.1.0");
+        report.confirmed(Severity::High, "sudo", "nopasswd", "entry found");
+        report.suspected(Severity::Low, "mounts", "/tmp", "option missing");
+        assert_eq!(report.count_validation(Validation::Confirmed), 1);
+        assert_eq!(report.count_validation(Validation::Suspected), 1);
+        assert_eq!(report.count_validation(Validation::Unverified), 0);
     }
 
     #[test]

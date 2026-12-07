@@ -11,6 +11,9 @@ pub struct Privilege {
     pub effective_uid: u32,
     pub real_gid: u32,
     pub effective_gid: u32,
+    /// False when /proc/self/status could not be parsed. Unknown identity must
+    /// never be represented as UID 0 or silently treated as root.
+    pub identity_available: bool,
 }
 
 impl Privilege {
@@ -18,19 +21,23 @@ impl Privilege {
         match read_identity() {
             Some(identity) => identity,
             None => Privilege {
-                real_uid: 0,
-                effective_uid: 0,
-                real_gid: 0,
-                effective_gid: 0,
+                real_uid: u32::MAX,
+                effective_uid: u32::MAX,
+                real_gid: u32::MAX,
+                effective_gid: u32::MAX,
+                identity_available: false,
             },
         }
     }
 
     pub fn is_root(&self) -> bool {
-        return self.effective_uid == 0;
+        return self.identity_available && self.effective_uid == 0;
     }
 
     pub fn label(&self) -> &'static str {
+        if self.identity_available == false {
+            return "unknown";
+        }
         if self.is_root() {
             return "root";
         }
@@ -38,6 +45,10 @@ impl Privilege {
     }
 
     pub fn describe(&self) -> String {
+        if self.identity_available == false {
+            return String::from("uid/gid identity unavailable (privilege unknown)");
+        }
+
         return format!(
             "ruid={} euid={} rgid={} egid={} ({})",
             self.real_uid,
@@ -92,6 +103,7 @@ fn read_identity() -> Option<Privilege> {
         effective_uid,
         real_gid,
         effective_gid,
+        identity_available: true,
     });
 }
 
@@ -113,9 +125,24 @@ mod tests {
             effective_uid: 0,
             real_gid: 1000,
             effective_gid: 0,
+            identity_available: true,
         };
         assert_eq!(privilege.is_root(), true);
         assert_eq!(privilege.label(), "root");
+    }
+
+    #[test]
+    fn unavailable_identity_is_not_misclassified_as_root() {
+        let privilege = Privilege {
+            real_uid: u32::MAX,
+            effective_uid: u32::MAX,
+            real_gid: u32::MAX,
+            effective_gid: u32::MAX,
+            identity_available: false,
+        };
+        assert_eq!(privilege.is_root(), false);
+        assert_eq!(privilege.label(), "unknown");
+        assert!(privilege.describe().contains("privilege unknown"));
     }
 
     #[test]
@@ -125,6 +152,7 @@ mod tests {
             effective_uid: 1000,
             real_gid: 1000,
             effective_gid: 1000,
+            identity_available: true,
         };
         assert_eq!(privilege.is_root(), false);
         assert_eq!(privilege.label(), "non-root");

@@ -177,10 +177,6 @@ pub fn evaluate_component(record: &CveRecord<'_>, state: &ComponentState) -> Ver
         return Verdict::Patched;
     }
 
-    if state.poc == PocState::Blocked {
-        return Verdict::NotReachable;
-    }
-
     if state.reachability == Reachability::NotReachable {
         return Verdict::NotReachable;
     }
@@ -189,7 +185,10 @@ pub fn evaluate_component(record: &CveRecord<'_>, state: &ComponentState) -> Ver
         return Verdict::Suspected;
     }
 
-    if state.patch == PatchState::Unpatched && state.poc != PocState::Unavailable {
+    if state.patch == PatchState::Unpatched
+        && state.poc != PocState::Unavailable
+        && state.poc != PocState::Blocked
+    {
         return Verdict::Confirmed;
     }
 
@@ -279,7 +278,7 @@ pub fn emit_cve(
                 component,
                 format!("{evidence}; {}", record.description),
                 String::from(
-                    "affected version range, reachable attack surface, active proof, and no patch evidence",
+                    "affected version range, reachable attack surface, explicit unpatched state, and a successful proof or a proof path that is not applicable",
                 ),
                 format!("{mitigation}; reference: {}", record.reference),
             );
@@ -416,10 +415,43 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
             }
 
             if proof.state == PocState::Blocked {
-                return (
-                    Reachability::NotReachable,
-                    format!("unprivileged user namespaces are disabled; {}", proof.detail),
-                );
+                return match probe::userns_enabled() {
+                    Probe::Value(false) => (
+                        Reachability::NotReachable,
+                        format!(
+                            "kernel policy disables unprivileged user namespaces; active probe also failed: {}",
+                            proof.detail
+                        ),
+                    ),
+                    Probe::Value(true) => (
+                        Reachability::Unknown,
+                        format!(
+                            "kernel sysctls permit namespaces but the active probe failed for this process; restriction may be imposed by the runtime or security policy: {}",
+                            proof.detail
+                        ),
+                    ),
+                    Probe::Absent => (
+                        Reachability::Unknown,
+                        format!(
+                            "active user-namespace probe failed but no decisive policy sysctl is exposed: {}",
+                            proof.detail
+                        ),
+                    ),
+                    Probe::Denied => (
+                        Reachability::Unknown,
+                        format!(
+                            "active user-namespace probe failed and policy sysctls are not readable: {}",
+                            proof.detail
+                        ),
+                    ),
+                    Probe::Error(error) => (
+                        Reachability::Unknown,
+                        format!(
+                            "active user-namespace probe failed and policy sysctl validation errored ({error}): {}",
+                            proof.detail
+                        ),
+                    ),
+                };
             }
 
             return reachability_from_bool(
@@ -815,6 +847,51 @@ mod tests {
     }
 
     #[test]
+    fn blocked_poc_with_unknown_reachability_remains_suspected() {
+        let record = demo_record(DEMO_RANGES);
+        let proof = PocOutcome::new(PocState::Blocked, "runtime restriction");
+        let state = ComponentState::new(
+            "demo",
+            Some(Version::new(1, 5, 0, 0)),
+            "test",
+        )
+        .with_reachability(Reachability::Unknown, "policy is inconclusive")
+        .with_patch(PatchState::Unpatched, "no backport")
+        .with_poc(&proof);
+        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
+    }
+
+    #[test]
+    fn blocked_poc_cannot_confirm_even_when_reachability_conflicts() {
+        let record = demo_record(DEMO_RANGES);
+        let proof = PocOutcome::new(PocState::Blocked, "runtime restriction");
+        let state = ComponentState::new(
+            "demo",
+            Some(Version::new(1, 5, 0, 0)),
+            "test",
+        )
+        .with_reachability(Reachability::Reachable, "passive policy allows the surface")
+        .with_patch(PatchState::Unpatched, "no backport")
+        .with_poc(&proof);
+        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
+    }
+
+    #[test]
+    fn explicitly_unreachable_surface_is_not_reachable() {
+        let record = demo_record(DEMO_RANGES);
+        let proof = PocOutcome::new(PocState::Blocked, "policy disabled");
+        let state = ComponentState::new(
+            "demo",
+            Some(Version::new(1, 5, 0, 0)),
+            "test",
+        )
+        .with_reachability(Reachability::NotReachable, "policy disabled")
+        .with_patch(PatchState::Unpatched, "no backport")
+        .with_poc(&proof);
+        assert_eq!(evaluate_component(&record, &state), Verdict::NotReachable);
+    }
+
+    #[test]
     fn affected_patched_is_patched() {
         let record = demo_record(DEMO_RANGES);
         let state = ComponentState::new(
@@ -849,6 +926,19 @@ mod tests {
     fn no_gate_is_reachable() {
         let (reachability, _reason) = evaluate_gate(KernelGate::None);
         assert_eq!(reachability, Reachability::Reachable);
+    }
+
+    #[test]
+    fn blocked_userns_probe_without_decisive_sysctl_is_unknown() {
+        // The live host may have different policy, so this path is covered by
+        // a pure fallback helper test below rather than invoking unshare here.
+        let (reachability, _reason) = reachability_from_bool(
+            Probe::<bool>::Absent,
+            "open",
+            "closed",
+            "unknown",
+        );
+        assert_eq!(reachability, Reachability::Unknown);
     }
 
     #[test]

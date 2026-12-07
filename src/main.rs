@@ -16,6 +16,7 @@
 mod checks;
 mod cve;
 mod engine;
+mod logger;
 mod poc;
 mod privilege;
 mod probe;
@@ -49,23 +50,55 @@ fn run(arguments: &[String]) -> i32 {
         return 0;
     }
 
-    let mut filter = Vec::new();
-    for argument in arguments {
-        if argument.starts_with("--") {
-            continue;
+    let filter = match parse_filter(arguments) {
+        Ok(filter) => filter,
+        Err(error) => {
+            logger::error(&error);
+            return 2;
         }
-        filter.push(argument.clone());
-    }
+    };
 
     let context = ScanContext::collect();
     let report = engine::run(&context, &filter);
+    let validation_errors = report.validate();
     report.print();
+
+    if validation_errors.is_empty() == false {
+        for error in validation_errors {
+            logger::error(&format!("internal report validation failed: {error}"));
+        }
+        return 2;
+    }
 
     if report.has_findings() {
         return 1;
     }
 
     return 0;
+}
+
+fn parse_filter(arguments: &[String]) -> Result<Vec<String>, String> {
+    let available = engine::check_names();
+    let mut filter = Vec::new();
+
+    for argument in arguments {
+        if argument.starts_with("--") {
+            return Err(format!("unknown option: {argument}"));
+        }
+
+        let known = available
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(argument));
+        if known == false {
+            return Err(format!("unknown check: {argument}; use --list to view available checks"));
+        }
+
+        if filter.iter().any(|existing: &String| existing.eq_ignore_ascii_case(argument)) == false {
+            filter.push(argument.clone());
+        }
+    }
+
+    return Ok(filter);
 }
 
 fn has_flag(arguments: &[String], flag: &str) -> bool {
@@ -90,8 +123,8 @@ fn print_help() {
     println!("    --version    Show the program version");
     println!();
     println!("Without a check name every module runs. Check names are");
-    println!("case-insensitive. The exit code is 1 when at least one");
-    println!("security finding is present and 0 otherwise.");
+    println!("case-insensitive. Exit codes: 0 no findings, 1 security");
+    println!("findings present, 2 invalid arguments or report validation error.");
 }
 
 fn print_checks() {
@@ -121,6 +154,25 @@ mod tests {
     fn list_returns_success() {
         let arguments = vec!["--list".to_string()];
         assert_eq!(run(&arguments), 0);
+    }
+
+    #[test]
+    fn unknown_check_is_rejected() {
+        let arguments = vec!["does-not-exist".to_string()];
+        assert!(parse_filter(&arguments).is_err());
+    }
+
+    #[test]
+    fn unknown_option_is_rejected() {
+        let arguments = vec!["--not-supported".to_string()];
+        assert!(parse_filter(&arguments).is_err());
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_deduplicated() {
+        let arguments = vec!["KeRnEl".to_string(), "kernel".to_string()];
+        let filter = parse_filter(&arguments).unwrap();
+        assert_eq!(filter.len(), 1);
     }
 
     #[test]

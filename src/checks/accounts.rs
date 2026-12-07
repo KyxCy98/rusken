@@ -79,7 +79,14 @@ const PRIVILEGED_GROUPS: &[&str] = &[
 ];
 
 pub fn run(context: &ScanContext, report: &mut Report) {
-    if context.privilege.is_root() == false {
+    if context.privilege.identity_available == false {
+        report.unverified(
+            Severity::Low,
+            "accounts",
+            "privilege",
+            "process UID/GID identity could not be validated; privilege-dependent account visibility is unknown",
+        );
+    } else if context.privilege.is_root() == false {
         report.info(
             "accounts",
             "privilege",

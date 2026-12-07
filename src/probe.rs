@@ -290,40 +290,73 @@ pub fn config_enabled(config: &Probe<HashMap<String, String>>, key: &str) -> Opt
 
 /// Determine whether unprivileged user namespaces are available.
 pub fn userns_enabled() -> Probe<bool> {
-    match sysctl("kernel.apparmor_restrict_unprivileged_userns") {
-        Probe::Value(value) => {
-            if value == "1" {
+    // AppArmor's restriction sysctl is profile-dependent. A value of 1 does
+    // not globally disable user namespaces and must not be reported as such.
+    let clone_policy = sysctl("kernel.unprivileged_userns_clone");
+    let namespace_limit = sysctl("user.max_user_namespaces");
+    return evaluate_userns_policy(clone_policy, namespace_limit);
+}
+
+fn evaluate_userns_policy(
+    clone_policy: Probe<String>,
+    namespace_limit: Probe<String>,
+) -> Probe<bool> {
+    match (clone_policy, namespace_limit) {
+        (Probe::Value(clone), Probe::Value(limit)) => {
+            let clone_enabled = match clone.as_str() {
+                "0" => false,
+                "1" => true,
+                _ => return Probe::Error(format!(
+                    "unrecognized kernel.unprivileged_userns_clone value: {clone}"
+                )),
+            };
+            let limit = match limit.parse::<u64>() {
+                Ok(limit) => limit,
+                Err(_) => return Probe::Error(format!(
+                    "unparsable user.max_user_namespaces: {limit}"
+                )),
+            };
+            return Probe::Value(clone_enabled && limit > 0);
+        }
+        (Probe::Value(clone), Probe::Absent) => match clone.as_str() {
+            "0" => return Probe::Value(false),
+            "1" => return Probe::Value(true),
+            _ => return Probe::Error(format!(
+                "unrecognized kernel.unprivileged_userns_clone value: {clone}"
+            )),
+        },
+        (Probe::Absent, Probe::Value(limit)) => {
+            let limit = match limit.parse::<u64>() {
+                Ok(limit) => limit,
+                Err(_) => return Probe::Error(format!(
+                    "unparsable user.max_user_namespaces: {limit}"
+                )),
+            };
+            if limit == 0 {
                 return Probe::Value(false);
             }
+            // A positive namespace quota alone does not establish whether
+            // unprivileged callers are allowed to create namespaces.
+            return Probe::Absent;
         }
-        _ => {}
-    }
-
-    match sysctl("kernel.unprivileged_userns_clone") {
-        Probe::Value(value) => {
-            if value == "1" {
-                return Probe::Value(true);
+        (Probe::Denied, Probe::Value(limit)) => {
+            if limit.trim() == "0" {
+                return Probe::Value(false);
             }
-            return Probe::Value(false);
+            return Probe::Denied;
         }
-        _ => {}
-    }
-
-    match sysctl("user.max_user_namespaces") {
-        Probe::Value(value) => {
-            let number = match value.parse::<u64>() {
-                Ok(number) => number,
-                Err(_) => {
-                    return Probe::Error(format!(
-                        "unparsable user.max_user_namespaces: {value}"
-                    ));
-                }
-            };
-            return Probe::Value(number > 0);
+        (Probe::Error(error), Probe::Value(limit)) => {
+            if limit.trim() == "0" {
+                return Probe::Value(false);
+            }
+            return Probe::Error(error);
         }
-        Probe::Absent => return Probe::Absent,
-        Probe::Denied => return Probe::Denied,
-        Probe::Error(error) => return Probe::Error(error),
+        (Probe::Absent, Probe::Absent) => return Probe::Absent,
+        (Probe::Denied, _) | (_, Probe::Denied) => return Probe::Denied,
+        (Probe::Error(error), _) | (_, Probe::Error(error)) => {
+            return Probe::Error(error);
+        }
+        (_, Probe::Absent) => return Probe::Absent,
     }
 }
 
@@ -731,6 +764,42 @@ mod tests {
 
         let unavailable: Probe<HashMap<String, String>> = Probe::Absent;
         assert_eq!(config_enabled(&unavailable, "CONFIG_FOO"), None);
+    }
+
+    #[test]
+    fn userns_policy_respects_zero_namespace_limit_even_when_clone_is_enabled() {
+        let result = evaluate_userns_policy(
+            Probe::Value("1".to_string()),
+            Probe::Value("0".to_string()),
+        );
+        assert_eq!(result.value(), Some(false));
+    }
+
+    #[test]
+    fn userns_policy_requires_both_explicit_controls_to_allow_creation() {
+        let result = evaluate_userns_policy(
+            Probe::Value("1".to_string()),
+            Probe::Value("65536".to_string()),
+        );
+        assert_eq!(result.value(), Some(true));
+    }
+
+    #[test]
+    fn positive_namespace_quota_alone_does_not_prove_unprivileged_access() {
+        let result = evaluate_userns_policy(
+            Probe::Absent,
+            Probe::Value("65536".to_string()),
+        );
+        assert!(result.is_absent());
+    }
+
+    #[test]
+    fn zero_clone_policy_overrides_positive_namespace_quota() {
+        let result = evaluate_userns_policy(
+            Probe::Value("0".to_string()),
+            Probe::Value("65536".to_string()),
+        );
+        assert_eq!(result.value(), Some(false));
     }
 
     #[test]
