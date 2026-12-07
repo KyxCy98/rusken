@@ -28,7 +28,8 @@ tar -xzf rusken.tar.gz
 ./rusken-*/rusken
 ```
 
-macOS and Windows archives are published next to the Linux builds.
+Rusken is Linux-only: it inspects `/proc`, sysctls, and Linux security
+subsystems directly, so no macOS or Windows binaries are published.
 
 ## Usage
 
@@ -56,9 +57,7 @@ Pushing a tag such as `v0.1.0` triggers
 `.github/workflows/release.yml`. It builds:
 
 - `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static),
-- `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`,
-- `x86_64-apple-darwin` and `aarch64-apple-darwin`,
-- `x86_64-pc-windows-msvc`.
+- `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
 
 Each archive contains the `rusken` binary and the README. A `SHA256SUMS.txt`
 file is attached to the release alongside the archives.

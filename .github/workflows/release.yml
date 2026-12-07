@@ -11,50 +11,21 @@ permissions:
 jobs:
   build:
     name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           # Fully static Linux builds run on any distribution.
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
             tool: cargo
-            archive: tar.gz
-            ext: ""
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
             tool: cross
-            archive: tar.gz
-            ext: ""
           # Regular glibc Linux builds for the common desktop/server case.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
             tool: cargo
-            archive: tar.gz
-            ext: ""
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
             tool: cross
-            archive: tar.gz
-            ext: ""
-          # macOS builds, one per CPU architecture.
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            tool: cargo
-            archive: tar.gz
-            ext: ""
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            tool: cargo
-            archive: tar.gz
-            ext: ""
-          # Windows build.
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            tool: cargo
-            archive: zip
-            ext: ".exe"
 
     steps:
       - name: Check out the repository
@@ -94,15 +65,9 @@ jobs:
           name="rusken-${GITHUB_REF_NAME}-${{ matrix.target }}"
           asset="rusken-${{ matrix.target }}"
           mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/rustscan${{ matrix.ext }}" \
-             "dist/${name}/rusken${{ matrix.ext }}"
+          cp "target/${{ matrix.target }}/release/rustscan" "dist/${name}/rusken"
           cp README.md "dist/${name}/README.md"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            powershell -NoProfile -Command \
-              "Compress-Archive -Path 'dist/${name}' -DestinationPath 'dist/${asset}.zip'"
-          else
-            (cd dist && tar -czf "${asset}.tar.gz" "${name}")
-          fi
+          (cd dist && tar -czf "${asset}.tar.gz" "${name}")
 
       - name: Upload the packaged archive
         uses: actions/upload-artifact@v4
