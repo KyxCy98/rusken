@@ -49,9 +49,9 @@ pub enum Confidence {
 impl Confidence {
     pub fn label(self) -> &'static str {
         match self {
-            Confidence::Low => "low-confidence",
-            Confidence::Medium => "medium-confidence",
-            Confidence::High => "high-confidence",
+            Confidence::Low => "low_confidence",
+            Confidence::Medium => "medium_confidence",
+            Confidence::High => "high_confidence",
         }
     }
 }

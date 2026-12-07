@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Fully static Linux builds run on any distribution.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            tool: cargo
+            archive: tar.gz
+            ext: ""
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            tool: cross
+            archive: tar.gz
+            ext: ""
+          # Regular glibc Linux builds for the common desktop/server case.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            tool: cargo
+            archive: tar.gz
+            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            tool: cross
+            archive: tar.gz
+            ext: ""
+          # macOS builds, one per CPU architecture.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            tool: cargo
+            archive: tar.gz
+            ext: ""
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            tool: cargo
+            archive: tar.gz
+            ext: ""
+          # Windows build.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            tool: cargo
+            archive: zip
+            ext: ".exe"
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust with the target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: matrix.tool == 'cross'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build the binary
+        shell: bash
+        run: |
+          if [ "${{ matrix.tool }}" = "cross" ]; then
+            cross build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Package the binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="rusken-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          asset="rusken-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/rustscan${{ matrix.ext }}" \
+             "dist/${name}/rusken${{ matrix.ext }}"
+          cp README.md "dist/${name}/README.md"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -NoProfile -Command \
+              "Compress-Archive -Path 'dist/${name}' -DestinationPath 'dist/${asset}.zip'"
+          else
+            (cd dist && tar -czf "${asset}.tar.gz" "${name}")
+          fi
+
+      - name: Upload the packaged archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish the GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download every archive
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
