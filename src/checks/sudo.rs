@@ -4,7 +4,7 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::cve::Version;
+use crate::cve::{PackageVersion, Version};
 use crate::engine::{Check, ScanContext};
 use crate::probe;
 use crate::report::{Report, Severity};
@@ -528,13 +528,8 @@ fn check_cves_without_binary_version(
 ) {
     let (reachability, reason) = sudo_suid_reachability(binary);
     let package = read_dpkg_package_version("sudo");
-    let patch = match &package {
-        Some(_) => validation::vendor_patch_state(context, "sudo"),
-        None => (
-            PatchState::Unknown,
-            String::from("native package metadata did not provide an installed sudo version"),
-        ),
-    };
+    let native_package = package.as_deref().and_then(PackageVersion::parse);
+    let changelog = probe::package_changelog_any(&["sudo"]);
     for record in cvedb::SUDO_CVES {
         let (specific_reachability, specific_reason) = match record.id {
             "CVE-2025-32462" => host_option_reachability(sudoers, reachability, &reason),
@@ -544,9 +539,18 @@ fn check_cves_without_binary_version(
         };
         let source = package.as_ref().map(|value| format!("dpkg package {value}; embedded ELF version unavailable"))
             .unwrap_or_else(|| String::from("embedded ELF version unavailable; package version unavailable"));
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "sudo",
+            record.id,
+            native_package.as_ref(),
+            &changelog,
+        );
         let state = ComponentState::new("sudo", None, source)
             .with_reachability(specific_reachability, specific_reason)
-            .with_patch(patch.0, patch.1.clone());
+            .with_patch(patch, patch_reason)
+            .with_package(native_package.clone(), "native dpkg version")
+            .with_context(context);
         validation::emit_cve(
             report,
             "sudo",
@@ -629,23 +633,12 @@ fn check_cves_for_version(
         .as_deref()
         .map(|package_version| package_version != version)
         .unwrap_or(false);
-    let (patch, patch_reason) = if binary_package_mismatch {
-        (
-            PatchState::Unknown,
-            format!(
-                "ELF version {version} differs from installed package upstream version {}; binary provenance or replacement state is unknown",
-                package_upstream.as_deref().unwrap_or("unavailable"),
-            ),
-        )
-    } else {
-        match &package {
-            Some(_) => validation::vendor_patch_state(context, "sudo"),
-            None => (
-                PatchState::Unknown,
-                String::from("vendor package revision is unavailable; backport state cannot be established"),
-            ),
-        }
-    };
+    let native_package = package.as_deref().and_then(PackageVersion::parse);
+    let changelog = probe::package_changelog_any(&["sudo"]);
+    let mismatch_reason = format!(
+        "ELF version {version} differs from installed package upstream version {}; binary provenance or replacement state is unknown",
+        package_upstream.as_deref().unwrap_or("unavailable"),
+    );
 
     let (base_reachability, base_reason) = sudo_suid_reachability(binary);
 
@@ -656,9 +649,22 @@ fn check_cves_for_version(
             "CVE-2025-32462" => host_option_reachability(sudoers, base_reachability, &base_reason),
             _ => (Reachability::Unknown, String::from("no CVE-specific sudo policy validator is implemented")),
         };
+        let (patch, patch_reason) = if binary_package_mismatch {
+            (PatchState::Unknown, mismatch_reason.clone())
+        } else {
+            validation::resolve_patch(
+                context,
+                "sudo",
+                record.id,
+                native_package.as_ref(),
+                &changelog,
+            )
+        };
         let state = ComponentState::new("sudo", Some(binary_version), version_source.clone())
             .with_reachability(reachability, reason)
-            .with_patch(patch, patch_reason.clone());
+            .with_patch(patch, patch_reason)
+            .with_package(native_package.clone(), "native dpkg version")
+            .with_context(context);
         validation::emit_cve(
             report,
             "sudo",
@@ -1090,15 +1096,15 @@ fn is_non_privilege_line(line: &str) -> bool {
         Ok(tokens) => tokens,
         Err(_) => return false,
     };
-    match tokens.first().map(|token| token.value.as_str()) {
+    matches!(
+        tokens.first().map(|token| token.value.as_str()),
         Some("Defaults")
-        | Some("User_Alias")
-        | Some("Host_Alias")
-        | Some("Runas_Alias")
-        | Some("Cmnd_Alias")
-        | Some("Cmd_Alias") => true,
-        _ => false,
-    }
+            | Some("User_Alias")
+            | Some("Host_Alias")
+            | Some("Runas_Alias")
+            | Some("Cmnd_Alias")
+            | Some("Cmd_Alias")
+    )
 }
 
 fn is_command_alias_definition(line: &str) -> bool {
@@ -1820,7 +1826,7 @@ fn is_dangerous_environment(name: &str) -> bool {
         "TMPDIR",
     ];
 
-    known.iter().any(|candidate| name == *candidate) || name.starts_with("LD_")
+    known.contains(&name) || name.starts_with("LD_")
 }
 
 fn check_nopasswd(text: &str, report: &mut Report) {

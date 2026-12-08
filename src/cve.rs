@@ -3,6 +3,7 @@
 // validation stage, so unused items are allowed here for now.
 #![allow(dead_code)]
 
+use std::cmp::Ordering;
 use std::fmt;
 
 /// A comparable software version.
@@ -117,87 +118,226 @@ impl fmt::Display for Version {
     }
 }
 
-/// A distribution package version.
+/// A distribution package version with full dpkg comparison semantics.
 ///
-/// Debian and Ubuntu append a revision and an update marker to the upstream
-/// version, for example `2.36-9+deb12u7` or `1:9.2p1-2+deb12u3`. Comparing the
-/// upstream part alone cannot tell `deb12u2` from `deb12u7`, so the revision
-/// and update number are kept as separate ordered fields.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+/// Debian and Ubuntu package versions have the form
+/// `[epoch:]upstream[-revision]`, for example `2.36-9+deb12u7` or
+/// `1:9.2p1-2+deb12u3`. dpkg compares the epoch first, then the upstream
+/// version, then the revision. The upstream and revision strings are compared
+/// with the dpkg character-weight algorithm, where `~` sorts before every
+/// other character and digit runs are compared numerically.
+///
+/// The original strings are preserved instead of being normalised into a fixed
+/// numeric tuple. Extracting only leading numbers cannot distinguish
+/// `2.35-0ubuntu3.8` from `2.35-0ubuntu3.18`, cannot model epoch changes, and
+/// silently discards non-numeric Debian revisions.
+#[derive(Clone, Debug)]
 pub struct PackageVersion {
-    pub upstream: Version,
-    pub revision: u32,
-    pub update: u32,
+    pub epoch: u64,
+    pub upstream: String,
+    pub revision: String,
+    raw: String,
 }
 
 impl PackageVersion {
+    /// Parse a native Debian/Ubuntu package version.
+    ///
+    /// Invalid epochs (non-numeric or overflowing), empty components, and
+    /// characters that dpkg does not permit in a version are rejected rather
+    /// than approximated.
     pub fn parse(text: &str) -> Option<PackageVersion> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
         }
-
-        let mut upstream_text = trimmed;
-        let mut revision_text = "";
-
-        if let Some(position) = trimmed.find('-') {
-            upstream_text = &trimmed[..position];
-            revision_text = &trimmed[position + 1..];
+        if trimmed.chars().any(|character| character.is_control() || character.is_whitespace()) {
+            return None;
         }
 
-        let upstream = match Version::parse(upstream_text) {
-            Some(upstream) => upstream,
-            None => return None,
+        let (epoch, remainder) = match trimmed.find(':') {
+            Some(position) => {
+                let prefix = &trimmed[..position];
+                if prefix.is_empty() || prefix.chars().all(|character| character.is_ascii_digit()) == false {
+                    return None;
+                }
+                let epoch = match prefix.parse::<u64>() {
+                    Ok(value) => value,
+                    Err(_) => return None,
+                };
+                (epoch, &trimmed[position + 1..])
+            }
+            None => (0u64, trimmed),
         };
 
-        let revision = leading_number(revision_text).unwrap_or(0);
-        let update = trailing_update(revision_text);
+        let (upstream, revision) = match remainder.rfind('-') {
+            Some(position) => {
+                let upstream = &remainder[..position];
+                let revision = &remainder[position + 1..];
+                if upstream.is_empty() || revision.is_empty() {
+                    return None;
+                }
+                (upstream, revision)
+            }
+            None => (remainder, ""),
+        };
+
+        if upstream.is_empty() {
+            return None;
+        }
+        if upstream
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".+-~".contains(character))
+            == false
+        {
+            return None;
+        }
+        if revision
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".+~".contains(character))
+            == false
+        {
+            return None;
+        }
 
         return Some(PackageVersion {
-            upstream,
-            revision,
-            update,
+            epoch,
+            upstream: upstream.to_string(),
+            revision: revision.to_string(),
+            raw: trimmed.to_string(),
         });
     }
 
-    pub fn display_full(self) -> String {
-        if self.revision == 0 && self.update == 0 {
-            return self.upstream.display_full();
-        }
-        return format!(
-            "{}-{}+u{}",
-            self.upstream.display_full(),
-            self.revision,
-            self.update
-        );
+    /// The original native package version, unchanged.
+    pub fn display_full(&self) -> String {
+        return self.raw.clone();
+    }
+
+    pub fn raw(&self) -> &str {
+        return &self.raw;
+    }
+
+    /// Upstream component without the epoch or distribution revision.
+    ///
+    /// This is the only component that may be compared against an upstream
+    /// CVE range; the package revision is compared only against a vendor
+    /// advisory fixed version.
+    pub fn upstream_text(&self) -> &str {
+        return &self.upstream;
     }
 }
 
-/// Extract the number after a `u` marker in a distribution revision.
-///
-/// `9+deb12u7` yields `7`, `2+deb12u3` yields `3`, and a revision without a
-/// `u` marker yields `0`.
-fn trailing_update(text: &str) -> u32 {
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
+impl PartialEq for PackageVersion {
+    fn eq(&self, other: &Self) -> bool {
+        return compare_package_versions(self, other) == Ordering::Equal;
+    }
+}
 
-    while index < bytes.len() {
-        if bytes[index] == b'u' {
-            let mut end = index + 1;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > index + 1 {
-                let number = &text[index + 1..end];
-                if let Ok(value) = number.parse::<u32>() {
-                    return value;
-                }
-            }
-        }
-        index += 1;
+impl Eq for PackageVersion {}
+
+impl PartialOrd for PackageVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        return Some(self.cmp(other));
+    }
+}
+
+impl Ord for PackageVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return compare_package_versions(self, other);
+    }
+}
+
+fn compare_package_versions(left: &PackageVersion, right: &PackageVersion) -> Ordering {
+    let epoch = left.epoch.cmp(&right.epoch);
+    if epoch != Ordering::Equal {
+        return epoch;
     }
 
-    return 0;
+    let upstream = verrevcmp(left.upstream.as_bytes(), right.upstream.as_bytes());
+    if upstream != Ordering::Equal {
+        return upstream;
+    }
+
+    return verrevcmp(left.revision.as_bytes(), right.revision.as_bytes());
+}
+
+/// Character weight used by dpkg's `verrevcmp`.
+///
+/// Tilde is lower than the empty string, letters compare by their byte value,
+/// and every other non-digit sorts above letters.
+fn dpkg_order(byte: u8) -> i32 {
+    if byte.is_ascii_digit() {
+        return 0;
+    }
+    if byte == b'~' {
+        return -1;
+    }
+    if byte.is_ascii_alphabetic() {
+        return byte as i32;
+    }
+    return byte as i32 + 256;
+}
+
+/// Compare two version components exactly as dpkg's `verrevcmp` does.
+fn verrevcmp(left: &[u8], right: &[u8]) -> Ordering {
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+
+    while left_index < left.len() || right_index < right.len() {
+        while (left_index < left.len() && left[left_index].is_ascii_digit() == false)
+            || (right_index < right.len() && right[right_index].is_ascii_digit() == false)
+        {
+            let left_order = if left_index < left.len() && left[left_index].is_ascii_digit() == false {
+                dpkg_order(left[left_index])
+            } else {
+                0
+            };
+            let right_order = if right_index < right.len() && right[right_index].is_ascii_digit() == false {
+                dpkg_order(right[right_index])
+            } else {
+                0
+            };
+
+            if left_order != right_order {
+                return left_order.cmp(&right_order);
+            }
+
+            if left_index < left.len() && left[left_index].is_ascii_digit() == false {
+                left_index += 1;
+            }
+            if right_index < right.len() && right[right_index].is_ascii_digit() == false {
+                right_index += 1;
+            }
+        }
+
+        while left_index < left.len() && left[left_index] == b'0' {
+            left_index += 1;
+        }
+        while right_index < right.len() && right[right_index] == b'0' {
+            right_index += 1;
+        }
+
+        let left_start = left_index;
+        while left_index < left.len() && left[left_index].is_ascii_digit() {
+            left_index += 1;
+        }
+        let right_start = right_index;
+        while right_index < right.len() && right[right_index].is_ascii_digit() {
+            right_index += 1;
+        }
+
+        let left_length = left_index - left_start;
+        let right_length = right_index - right_start;
+        if left_length != right_length {
+            return left_length.cmp(&right_length);
+        }
+
+        let digits = left[left_start..left_index].cmp(&right[right_start..right_index]);
+        if digits != Ordering::Equal {
+            return digits;
+        }
+    }
+
+    return Ordering::Equal;
 }
 
 /// A half-open affected range: introduced <= version < fixed.
@@ -389,8 +529,9 @@ mod tests {
         let older = PackageVersion::parse("2.36-9+deb12u2").unwrap();
         let newer = PackageVersion::parse("2.36-9+deb12u7").unwrap();
         assert!(older < newer);
-        assert_eq!(older.revision, 9);
-        assert_eq!(newer.update, 7);
+        assert_eq!(older.upstream, "2.36");
+        assert_eq!(older.revision, "9+deb12u2");
+        assert_eq!(newer.revision, "9+deb12u7");
     }
 
     #[test]
@@ -401,13 +542,163 @@ mod tests {
     }
 
     #[test]
-    fn package_version_strips_epoch() {
+    fn package_version_retains_epoch_upstream_and_revision() {
         let version = PackageVersion::parse("1:9.2p1-2+deb12u3").unwrap();
-        assert_eq!(version.upstream.major, 9);
-        assert_eq!(version.upstream.minor, 2);
-        assert_eq!(version.upstream.build, 1);
-        assert_eq!(version.revision, 2);
-        assert_eq!(version.update, 3);
+        assert_eq!(version.epoch, 1);
+        assert_eq!(version.upstream, "9.2p1");
+        assert_eq!(version.revision, "2+deb12u3");
+        assert_eq!(version.display_full(), "1:9.2p1-2+deb12u3");
+    }
+
+    #[test]
+    fn ubuntu_update_suffix_orders_numerically() {
+        // Required audit case: 3.18 must be newer than 3.8. A leading-number
+        // parser treats both as revision 0 and wrongly declares them equal.
+        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
+        let fixed = PackageVersion::parse("2.35-0ubuntu3.8").unwrap();
+        assert!(installed > fixed);
+        assert_eq!(installed.display_full(), "2.35-0ubuntu3.18");
+        assert_eq!(fixed.display_full(), "2.35-0ubuntu3.8");
+    }
+
+    #[test]
+    fn openssh_epoch_and_revision_are_preserved() {
+        let installed = PackageVersion::parse("1:8.9p1-3ubuntu0.18").unwrap();
+        let older = PackageVersion::parse("1:8.9p1-3ubuntu0.9").unwrap();
+        assert_eq!(installed.epoch, 1);
+        assert_eq!(installed.upstream, "8.9p1");
+        assert_eq!(installed.revision, "3ubuntu0.18");
+        assert_eq!(installed.upstream_text(), "8.9p1");
+        assert!(installed > older);
+    }
+
+    #[test]
+    fn epoch_is_compared_before_upstream() {
+        let lower_epoch = PackageVersion::parse("9.0-1").unwrap();
+        let higher_epoch = PackageVersion::parse("1:1.0-1").unwrap();
+        assert!(higher_epoch > lower_epoch);
+        assert_eq!(higher_epoch.epoch, 1);
+        assert_eq!(lower_epoch.epoch, 0);
+    }
+
+    #[test]
+    fn tilde_sorts_before_plain_version() {
+        let prerelease = PackageVersion::parse("1.0~rc1-1").unwrap();
+        let release = PackageVersion::parse("1.0-1").unwrap();
+        assert!(prerelease < release);
+
+        let earlier_tilde = PackageVersion::parse("1.0~~-1").unwrap();
+        let later_tilde = PackageVersion::parse("1.0~-1").unwrap();
+        assert!(earlier_tilde < later_tilde);
+    }
+
+    #[test]
+    fn identical_package_versions_compare_equal() {
+        let first = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
+        let second = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.cmp(&second), Ordering::Equal);
+    }
+
+    #[test]
+    fn package_version_before_and_after_fixed() {
+        let fixed = PackageVersion::parse("2.35-0ubuntu3.8").unwrap();
+        let before = PackageVersion::parse("2.35-0ubuntu3.7").unwrap();
+        let after = PackageVersion::parse("2.35-0ubuntu3.9").unwrap();
+        assert!(before < fixed);
+        assert!(after > fixed);
+
+        // Required acceptance case: numeric extraction would compare `3.18`
+        // as less than `3.8`, while dpkg compares the digit runs numerically.
+        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
+        assert!(installed > fixed);
+        assert_eq!(installed.upstream, "2.35");
+        assert_eq!(installed.revision, "0ubuntu3.18");
+    }
+
+    #[test]
+    fn comparator_matches_system_dpkg_for_curated_versions() {
+        // Differential check against the real dpkg implementation. The test is
+        // skipped on hosts without dpkg, but on Debian/Ubuntu it validates the
+        // epoch, tilde, digit-run, and Ubuntu/Debian revision behaviour.
+        let available = std::process::Command::new("dpkg")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if available == false {
+            return;
+        }
+
+        let pairs = [
+            ("1.0~rc1-1", "1.0-1"),
+            ("1.0~~-1", "1.0~-1"),
+            ("2.35-0ubuntu3.18", "2.35-0ubuntu3.8"),
+            ("2.35-0ubuntu3.7", "2.35-0ubuntu3.8"),
+            ("1:8.9p1-3ubuntu0.18", "1:8.9p1-3ubuntu0.10"),
+            ("2.36-9+deb12u2", "2.36-9+deb12u7"),
+            ("2.36-9+deb12u10", "2.36-9+deb12u7"),
+            ("1.9.13p2-1", "1.9.13p2-2"),
+            ("1.0-1ubuntu1", "1.0-1ubuntu2"),
+            ("1.0-1~bpo1", "1.0-1"),
+            ("0:1.0-1", "1.0-1"),
+            ("1.0a-1", "1.0-1"),
+            ("1.0+deb12u1-1", "1.0-1"),
+        ];
+
+        for (left_text, right_text) in pairs {
+            let left = PackageVersion::parse(left_text)
+                .unwrap_or_else(|| panic!("cannot parse {left_text}"));
+            let right = PackageVersion::parse(right_text)
+                .unwrap_or_else(|| panic!("cannot parse {right_text}"));
+
+            let dpkg_order = dpkg_compare(left_text, right_text)
+                .unwrap_or_else(|| panic!("dpkg could not compare {left_text} and {right_text}"));
+            assert_eq!(
+                left.cmp(&right),
+                dpkg_order,
+                "comparator disagrees with dpkg for {left_text} vs {right_text}"
+            );
+        }
+    }
+
+    fn dpkg_compare(left: &str, right: &str) -> Option<Ordering> {
+        for (operator, ordering) in [
+            ("lt", Ordering::Less),
+            ("eq", Ordering::Equal),
+            ("gt", Ordering::Greater),
+        ] {
+            let status = std::process::Command::new("dpkg")
+                .args(["--compare-versions", left, operator, right])
+                .status()
+                .ok()?;
+            if status.success() {
+                return Some(ordering);
+            }
+        }
+        return None;
+    }
+
+    #[test]
+    fn invalid_package_versions_are_rejected() {
+        assert_eq!(PackageVersion::parse(""), None);
+        assert_eq!(PackageVersion::parse("   "), None);
+        assert_eq!(PackageVersion::parse("1.0-"), None);
+        assert_eq!(PackageVersion::parse("-1"), None);
+        assert_eq!(PackageVersion::parse("1.0 1"), None);
+        assert_eq!(PackageVersion::parse("x:1.0-1"), None);
+        assert_eq!(PackageVersion::parse(":1.0-1"), None);
+        assert_eq!(PackageVersion::parse("1.0-1:2"), None);
+        assert_eq!(PackageVersion::parse("1:2:3.0-1"), None);
+    }
+
+    #[test]
+    fn overflowing_epoch_and_components_are_rejected() {
+        assert_eq!(
+            PackageVersion::parse("18446744073709551616:1.0-1"),
+            None
+        );
+        assert_eq!(Version::parse("1.4294967296.0"), None);
     }
 
     #[test]

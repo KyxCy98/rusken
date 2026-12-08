@@ -531,8 +531,16 @@ fn check_world_writable(report: &mut Report) {
             continue;
         }
 
+        let mode = metadata.permissions().mode() & 0o7777;
+
+        // `/dev/shm` and `/dev/mqueue` are world-writable tmpfs directories
+        // with the sticky bit (1777) by design. The sticky bit prevents one
+        // user from removing another user's entries, so this is not a defect.
+        if metadata.file_type().is_dir() && (mode & 0o1000) != 0 {
+            continue;
+        }
+
         total += 1;
-        let mode = metadata.permissions().mode() & 0o777;
 
         if (mode & 0o002) != 0 {
             bad.push((entry.path().display().to_string(), mode));
@@ -553,7 +561,7 @@ fn check_world_writable(report: &mut Report) {
             Severity::Medium,
             "dev",
             entry.0,
-            format!("world-writable device node (mode {:o})", entry.1),
+            format!("world-writable entry (mode {:o})", entry.1),
         );
     }
 }

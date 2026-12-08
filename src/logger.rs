@@ -17,6 +17,11 @@ impl Logger {
         };
     }
 
+    /// Construct a logger with an explicit colour decision.
+    ///
+    /// Used by tests and by embedding callers that render to a captured stream
+    /// instead of a terminal.
+    #[allow(dead_code)]
     pub fn with_color(color: bool) -> Logger {
         return Logger { color };
     }

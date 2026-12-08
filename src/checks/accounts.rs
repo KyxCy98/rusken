@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 
-use crate::cve::Version;
+use crate::cve::{PackageVersion, Version};
 use crate::engine::{Check, ScanContext};
 use crate::probe;
 use crate::report::{Report, Severity};
@@ -151,11 +151,14 @@ pub fn run(context: &ScanContext, report: &mut Report) {
 }
 
 fn check_shadow_cves(context: &ScanContext, report: &mut Report) {
+    // Native package metadata is authoritative for distribution advisory
+    // comparison because it retains the epoch and the full revision. The
+    // binary banner is only a fallback when no package database is readable.
     let mut candidates: Vec<(&'static str, probe::Probe<String>)> = Vec::new();
-    candidates.push(("passwd --version", probe::binary_version("passwd", &["--version"])));
     candidates.push(("package shadow-utils", probe::package_version("shadow-utils")));
     candidates.push(("package passwd", probe::package_version("passwd")));
     candidates.push(("package shadow", probe::package_version("shadow")));
+    candidates.push(("passwd --version", probe::binary_version("passwd", &["--version"])));
 
     let mut version_text: Option<String> = None;
     let mut source = String::new();
@@ -221,16 +224,32 @@ fn check_shadow_cves(context: &ScanContext, report: &mut Report) {
     };
 
     let (reachability, reachability_reason) = subordinate_id_reachability();
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "shadow-utils");
-
+    // A binary banner does not carry the native package epoch or revision, so
+    // only a probe that explicitly read package metadata may be compared with
+    // a distribution advisory.
+    let package_version = if source.starts_with("package ") {
+        PackageVersion::parse(&version_text)
+    } else {
+        None
+    };
     for record in cvedb::SHADOW_CVES {
+        let (patch, patch_reason) = validation::resolve_patch_for(
+            context,
+            "shadow-utils",
+            record.id,
+            package_version.as_ref(),
+            &["shadow-utils", "passwd", "shadow"],
+        );
+
         let state = ComponentState::new(
             "shadow-utils",
             Some(version),
             format!("{source} reports {version_text}"),
         )
         .with_reachability(reachability, reachability_reason.clone())
-        .with_patch(patch, patch_reason.clone());
+        .with_patch(patch, patch_reason)
+        .with_package(package_version.clone(), format!("{source} reports {version_text}"))
+        .with_context(context);
 
         validation::emit_cve(
             report,
@@ -319,6 +338,12 @@ fn subordinate_id_reachability() -> (Reachability, String) {
 }
 
 fn check_file_permissions(report: &mut Report) {
+    // `maximum_mode` is the widest mode a correct installation may use.
+    // `/etc/passwd` and `/etc/group` are world-readable by design, so the only
+    // dangerous world bit for them is write access. `secret` marks files whose
+    // content must stay hidden; for those the maximum mode already excludes
+    // world read. The owning group may be `root` or the distro `shadow` group
+    // (for example Debian uses `0:42` for `/etc/shadow`).
     let files: &[(&str, u32, bool, Severity)] = &[
         ("/etc/passwd", 0o644, false, Severity::Medium),
         ("/etc/shadow", 0o640, true, Severity::Critical),
@@ -327,10 +352,12 @@ fn check_file_permissions(report: &mut Report) {
         ("/etc/security/opasswd", 0o600, true, Severity::High),
     ];
 
+    let shadow_group = shadow_gid();
+
     for file in files {
         let path = file.0;
         let maximum_mode = file.1;
-        let must_be_root = file.2;
+        let secret = file.2;
         let severity = file.3;
 
         let metadata = match fs::metadata(path) {
@@ -342,15 +369,11 @@ fn check_file_permissions(report: &mut Report) {
         let uid = metadata.uid();
         let gid = metadata.gid();
 
-        let world_clean = (mode & 0o007) == 0;
+        let world_writable = (mode & 0o002) != 0;
         let mode_clean = (mode & !maximum_mode) == 0;
-        let owner_clean = if must_be_root {
-            uid == 0 && gid == 0
-        } else {
-            true
-        };
+        let owner_clean = file_owner_trusted(uid, gid, secret, shadow_group);
 
-        if world_clean && mode_clean && owner_clean {
+        if world_writable == false && mode_clean && owner_clean {
             report.clean(
                 "accounts",
                 path,
@@ -361,17 +384,56 @@ fn check_file_permissions(report: &mut Report) {
 
         let mut problems: Vec<String> = Vec::new();
 
-        if world_clean == false {
-            problems.push(String::from("world-accessible"));
+        if world_writable {
+            problems.push(String::from("world-writable"));
         }
         if mode_clean == false {
             problems.push(format!("mode {mode:o} wider than {maximum_mode:o}"));
         }
         if owner_clean == false {
-            problems.push(format!("uid {uid} gid {gid}; expected root:root"));
+            let expected = if secret {
+                "uid 0 with root or shadow group"
+            } else {
+                "root:root"
+            };
+            problems.push(format!("uid {uid} gid {gid}; expected {expected}"));
         }
 
         report.confirmed(severity, "accounts", path, problems.join("; "));
+    }
+}
+
+/// Return the numeric GID of the `shadow` group when it exists.
+fn shadow_gid() -> Option<u32> {
+    let text = fs::read_to_string("/etc/group").ok()?;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        if fields[0] != "shadow" {
+            continue;
+        }
+        return fields[2].parse::<u32>().ok();
+    }
+    return None;
+}
+
+/// Ownership is trusted when the file is owned by root and either the group
+/// is root or, for secret files, the distribution shadow group.
+fn file_owner_trusted(uid: u32, gid: u32, secret: bool, shadow_group: Option<u32>) -> bool {
+    if uid != 0 {
+        return false;
+    }
+    if gid == 0 {
+        return true;
+    }
+    if secret == false {
+        return false;
+    }
+    match shadow_group {
+        Some(value) => return gid == value,
+        None => return false,
     }
 }
 
@@ -1333,16 +1395,23 @@ fn check_lockout_fallback(report: &mut Report) {
 }
 
 fn check_backup_files(report: &mut Report) {
-    let backups: &[(&str, u32)] = &[
-        ("/etc/passwd-", 0o600),
-        ("/etc/shadow-", 0o600),
-        ("/etc/group-", 0o600),
-        ("/etc/gshadow-", 0o600),
+    // Backup modes mirror their live files: `passwd-`/`group-` are readable by
+    // all users on a normal installation, while `shadow-`/`gshadow-` must stay
+    // hidden. Only world-write is dangerous for every copy, and a wider mode is
+    // already rejected by `maximum_mode`, so world-read is not itself a defect.
+    let backups: &[(&str, u32, bool)] = &[
+        ("/etc/passwd-", 0o644, false),
+        ("/etc/shadow-", 0o640, true),
+        ("/etc/group-", 0o644, false),
+        ("/etc/gshadow-", 0o640, true),
     ];
+
+    let shadow_group = shadow_gid();
 
     for backup in backups {
         let path = backup.0;
         let maximum_mode = backup.1;
+        let secret = backup.2;
 
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -1351,20 +1420,30 @@ fn check_backup_files(report: &mut Report) {
 
         let mode = metadata.permissions().mode() & 0o777;
         let uid = metadata.uid();
+        let gid = metadata.gid();
 
-        let clean = (mode & 0o007) == 0 && (mode & !maximum_mode) == 0 && uid == 0;
+        let world_writable = (mode & 0o002) != 0;
+        let mode_clean = (mode & !maximum_mode) == 0;
+        let owner_clean = file_owner_trusted(uid, gid, secret, shadow_group);
 
-        if clean {
-            report.clean("accounts", path, format!("mode {mode:o}"));
+        if world_writable == false && mode_clean && owner_clean {
+            report.clean("accounts", path, format!("mode {mode:o} uid {uid} gid {gid}"));
             continue;
         }
 
-        report.confirmed(
-            Severity::High,
-            "accounts",
-            path,
-            format!("mode {mode:o} uid {uid}; backup is not root-only"),
-        );
+        let mut problems: Vec<String> = Vec::new();
+
+        if world_writable {
+            problems.push(String::from("world-writable"));
+        }
+        if mode_clean == false {
+            problems.push(format!("mode {mode:o} wider than {maximum_mode:o}"));
+        }
+        if owner_clean == false {
+            problems.push(format!("uid {uid} gid {gid}; backup is not root-owned"));
+        }
+
+        report.confirmed(Severity::High, "accounts", path, problems.join("; "));
     }
 }
 
@@ -1542,6 +1621,23 @@ mod tests {
         assert!(is_nologin_shell("/usr/sbin/nologin"));
         assert!(is_nologin_shell("/bin/false"));
         assert!(!is_nologin_shell("/bin/bash"));
+    }
+
+    #[test]
+    fn shadow_files_accept_root_and_shadow_group() {
+        // Debian installs /etc/shadow as 0:42 (shadow) and /etc/passwd as 0:0.
+        assert!(file_owner_trusted(0, 42, true, Some(42)));
+        assert!(file_owner_trusted(0, 0, true, Some(42)));
+        assert!(file_owner_trusted(0, 0, false, Some(42)));
+        // A secret file owned by an unrelated group must be reported.
+        assert!(file_owner_trusted(0, 1000, true, Some(42)) == false);
+        // A non-secret file must not gain a non-root group exemption.
+        assert!(file_owner_trusted(0, 42, false, Some(42)) == false);
+        // Anything not owned by root is untrusted.
+        assert!(file_owner_trusted(1000, 0, false, Some(42)) == false);
+        assert!(file_owner_trusted(1000, 42, true, Some(42)) == false);
+        // Without a resolvable shadow group only root ownership is accepted.
+        assert!(file_owner_trusted(0, 42, true, None) == false);
     }
 
     #[test]

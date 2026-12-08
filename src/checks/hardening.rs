@@ -4,8 +4,9 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::cve::Version;
+use crate::cve::{PackageVersion, Version};
 use crate::engine::{Check, ScanContext};
+use crate::probe;
 use crate::report::{Report, Severity};
 use crate::validation::{self, ComponentState, Reachability};
 
@@ -615,6 +616,10 @@ enum BinaryInventoryState {
 }
 
 /// Names available to the CLI/report layer for per-binary inspection.
+///
+/// Retained as a stable inspection API even though the default scan reports the
+/// whole inventory through `check_binary_inventory`.
+#[allow(dead_code)]
 pub fn binary_inventory_names() -> Vec<&'static str> {
     SECURITY_BINARY_INVENTORY
         .iter()
@@ -624,6 +629,10 @@ pub fn binary_inventory_names() -> Vec<&'static str> {
 
 /// Inspect one known system binary without creating or modifying it.
 /// Returns false when `name` is not part of the built-in inventory.
+///
+/// Retained for targeted inspection by an embedding caller; the default scan
+/// inspects every entry with `inspect_binary_spec`.
+#[allow(dead_code)]
 pub fn inspect_binary(name: &str, report: &mut Report) -> bool {
     let spec = match SECURITY_BINARY_INVENTORY
         .iter()
@@ -871,7 +880,10 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
         None => report.info("hardening", "pkexec binary", "pkexec executable was not found"),
     }
 
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "polkit");
+    let package_version = version_text
+        .as_deref()
+        .and_then(PackageVersion::parse);
+    let changelog = probe::package_changelog_any(&["polkitd", "policykit-1", "polkit"]);
 
     for record in cvedb::POLKIT_CVES {
         let (reachability, reason) = match record.id {
@@ -880,9 +892,19 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
             _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists")),
         };
 
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "polkit",
+            record.id,
+            package_version.as_ref(),
+            &changelog,
+        );
+
         let state = ComponentState::new("polkit", version, version_source.clone())
             .with_reachability(reachability, reason)
-            .with_patch(patch, patch_reason.clone());
+            .with_patch(patch, patch_reason)
+            .with_package(package_version.clone(), "native polkit package version")
+            .with_context(context);
 
         validation::emit_cve(
             report,
@@ -1023,7 +1045,8 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
         }
     };
 
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "glibc");
+    let package_version = PackageVersion::parse(&package_text);
+    let changelog = probe::package_changelog_any(&["libc6", "glibc"]);
     let (setuid_reachability, setuid_reason) = validation::setuid_reachability(
         &[
             "/usr/bin/su", "/bin/su", "/usr/bin/sudo", "/bin/sudo", "/usr/bin/passwd",
@@ -1047,13 +1070,23 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
             _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists")),
         };
 
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "glibc",
+            record.id,
+            package_version.as_ref(),
+            &changelog,
+        );
+
         let state = ComponentState::new(
             "glibc",
             Some(version),
             format!("native package {package_text}; upstream {upstream}"),
         )
         .with_reachability(reachability, reason)
-        .with_patch(patch, patch_reason.clone());
+        .with_patch(patch, patch_reason)
+        .with_package(package_version.clone(), format!("native package {package_text}"))
+        .with_context(context);
 
         validation::emit_cve(
             report,
@@ -1071,8 +1104,9 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
     let client_package = installed_package(&["openssh-client", "openssh-clients", "openssh"]);
     let server_version = package_upstream_lookup(&server_package);
     let client_version = package_upstream_lookup(&client_package);
+    let server_package_version = package_native_version(&server_package);
+    let client_package_version = package_native_version(&client_package);
 
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "openssh");
     let sshd_state = reachability_from_process("sshd");
     let agent_state = reachability_from_process("ssh-agent");
     let grace_time = effective_login_grace_time();
@@ -1156,13 +1190,15 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                     .map(|(version, _)| record.ranges.iter().any(|range| range.contains(*version)))
                     .unwrap_or(false);
                 let selected = match (server_version.as_ref(), client_version.as_ref()) {
-                    (Some(_), Some(client)) if client_matches && !server_matches => Some(client),
-                    (Some(server), _) => Some(server),
-                    (None, Some(client)) => Some(client),
+                    (Some(_), Some(client)) if client_matches && !server_matches => {
+                        Some((client, "openssh-client"))
+                    }
+                    (Some(server), _) => Some((server, "openssh-server")),
+                    (None, Some(client)) => Some((client, "openssh-client")),
                     (None, None) => None,
                 };
-                let (version, source) = match selected {
-                    Some((version, source)) => (*version, source.clone()),
+                let (version, source, package_label) = match selected {
+                    Some(((version, source), label)) => (*version, source.clone(), label),
                     None => {
                         report.unverified(
                             Severity::Medium,
@@ -1174,7 +1210,7 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                     }
                 };
                 (
-                    "openssh",
+                    package_label,
                     Some(version),
                     source,
                     Reachability::Unknown,
@@ -1185,9 +1221,48 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
             _ => continue,
         };
 
+        let (selected_package_version, changelog_packages): (&Option<PackageVersion>, &[&str]) =
+            match package {
+                "openssh-server" => (
+                    &server_package_version,
+                    &["openssh-server", "openssh"],
+                ),
+                "openssh-client" => (
+                    &client_package_version,
+                    &["openssh-client", "openssh-clients", "openssh"],
+                ),
+                _ => {
+                    if server_package_version.is_some() {
+                        (
+                            &server_package_version,
+                            &["openssh-server", "openssh"],
+                        )
+                    } else {
+                        (
+                            &client_package_version,
+                            &["openssh-client", "openssh-clients", "openssh"],
+                        )
+                    }
+                }
+            };
+
+        let changelog = probe::package_changelog_any(changelog_packages);
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "openssh",
+            record.id,
+            selected_package_version.as_ref(),
+            &changelog,
+        );
+
         let state = ComponentState::new(package, version, source)
             .with_reachability(reachability, reason)
-            .with_patch(patch, patch_reason.clone());
+            .with_patch(patch, patch_reason)
+            .with_package(
+                selected_package_version.clone(),
+                "native package version retained with epoch and distribution revision",
+            )
+            .with_context(context);
 
         validation::emit_cve(
             report,
@@ -1248,11 +1323,12 @@ fn check_systemd_cves(context: &ScanContext, report: &mut Report) {
     };
 
     let journald_state = reachability_from_process("systemd-journald");
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "systemd");
+    let package_version = package_native_version(&package);
+    let changelog = probe::package_changelog("systemd");
 
     for record in cvedb::SYSTEMD_CVES {
         let (reachability, reason, severity) = match record.id {
-            "CVE-2021-33910" => (journald_state.0.clone(), journald_state.1.clone(), Severity::High),
+            "CVE-2021-33910" => (journald_state.0, journald_state.1.clone(), Severity::High),
             "CVE-2023-26604" => (
                 Reachability::Unknown,
                 String::from("systemd package is installed; affected pager invocation and environment context were not established"),
@@ -1261,9 +1337,19 @@ fn check_systemd_cves(context: &ScanContext, report: &mut Report) {
             _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists"), Severity::Medium),
         };
 
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "systemd",
+            record.id,
+            package_version.as_ref(),
+            &changelog,
+        );
+
         let state = ComponentState::new("systemd", Some(version), source.clone())
             .with_reachability(reachability, reason)
-            .with_patch(patch, patch_reason.clone());
+            .with_patch(patch, patch_reason)
+            .with_package(package_version.clone(), "native systemd package version")
+            .with_context(context);
 
         validation::emit_cve(
             report,
@@ -1698,7 +1784,7 @@ fn sqlite_find_table_root_page(
         if row.len() < 4 {
             return false;
         }
-        let is_table = matches!(row.get(0), Some(SqliteValue::Text(kind)) if kind == "table");
+        let is_table = matches!(row.first(), Some(SqliteValue::Text(kind)) if kind == "table");
         let name_matches = matches!(row.get(1), Some(SqliteValue::Text(name)) if name == wanted);
         if !is_table || !name_matches {
             return false;
@@ -1986,7 +2072,7 @@ fn parse_rpm_header_package(header: &[u8]) -> Option<(String, String)> {
         }
         let value_start = data_start.checked_add(data_offset)?;
         match tag {
-            1000 | 1001 | 1002 if kind == 6 && count == 1 => {
+            1000..=1002 if kind == 6 && count == 1 => {
                 let value_end = header.get(value_start..data_end)?.iter().position(|byte| *byte == 0)? + value_start;
                 let value = std::str::from_utf8(header.get(value_start..value_end)?).ok()?.to_string();
                 match tag {
@@ -2047,7 +2133,7 @@ fn find_pacman_package_version(root: &str, names: &[&str]) -> Result<Option<Stri
             Err(_) => continue,
         };
         if let Some((name, version)) = parse_pacman_desc(&text) {
-            if names.iter().any(|candidate| *candidate == name) {
+            if names.contains(&name) {
                 return Ok(Some(version));
             }
         }
@@ -2106,7 +2192,7 @@ fn find_apk_package_version_in_text(text: &str, names: &[&str]) -> Option<String
                 version = Some(value.trim());
             }
         }
-        if package.map(|value| names.iter().any(|name| *name == value)).unwrap_or(false) {
+        if package.map(|value| names.contains(&value)).unwrap_or(false) {
             if let Some(version) = version {
                 if !version.is_empty() {
                     return Some(version.to_string());
@@ -2137,7 +2223,7 @@ fn find_dpkg_package_version(text: &str, names: &[&str]) -> Option<String> {
         }
 
         let package_matches = package
-            .map(|package| names.iter().any(|name| package == *name))
+            .map(|package| names.contains(&package))
             .unwrap_or(false);
         if package_matches && status == Some("install ok installed") {
             if let Some(version) = version {
@@ -2182,6 +2268,18 @@ fn package_upstream_lookup(package: &PackageLookup) -> Option<(Version, String)>
     let upstream = package_upstream_version(package_text)?;
     let version = Version::parse(&upstream)?;
     return Some((version, format!("native package {package_text}; upstream {upstream}")));
+}
+
+/// Parse the full native package version without dropping epoch or revision.
+///
+/// The upstream `Version` is used for CVE range matching, but the native
+/// package version must reach vendor advisory comparison unchanged.
+fn package_native_version(package: &PackageLookup) -> Option<PackageVersion> {
+    let package_text = match package {
+        PackageLookup::Found(version) => version,
+        _ => return None,
+    };
+    return PackageVersion::parse(package_text);
 }
 
 fn emit_package_unavailable(report: &mut Report, component: &str, package: &PackageLookup) {

@@ -37,6 +37,10 @@ impl PocState {
         }
     }
 
+    /// Convenience predicate retained for callers that consume a `PocState`
+    /// directly. The validation layer deliberately does not treat this as
+    /// exploitability evidence.
+    #[allow(dead_code)]
     pub fn is_reachable(self) -> bool {
         return self == PocState::Reachable;
     }

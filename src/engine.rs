@@ -48,6 +48,7 @@ impl Distro {
 pub struct OsRelease {
     pub id: String,
     pub version_id: String,
+    pub version_codename: String,
     pub pretty_name: String,
     pub id_like: String,
 }
@@ -169,6 +170,12 @@ fn read_os_release() -> OsRelease {
         match key {
             "ID" => release.id = value,
             "VERSION_ID" => release.version_id = value,
+            "VERSION_CODENAME" => release.version_codename = value,
+            // Ubuntu historically also publishes UBUNTU_CODENAME. Prefer the
+            // standard field but do not lose the codename when it is absent.
+            "UBUNTU_CODENAME" if release.version_codename.is_empty() => {
+                release.version_codename = value
+            }
             "PRETTY_NAME" => release.pretty_name = value,
             "ID_LIKE" => release.id_like = value,
             _ => {}

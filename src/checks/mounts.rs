@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::cve::Version;
+use crate::cve::{PackageVersion, Version};
 use crate::engine::{Check, ScanContext};
 use crate::probe;
 use crate::report::{Report, Severity};
@@ -407,7 +407,8 @@ fn check_util_linux_cves(context: &ScanContext, report: &mut Report) {
         }
     };
 
-    let (patch, patch_reason) = validation::vendor_patch_state(context, "util-linux");
+    let package_version = PackageVersion::parse(&package_text);
+    let changelog = probe::package_changelog_any(&["util-linux", "mount"]);
 
     // CveRecord contains version ranges and references, but no per-record
     // reachability gate. For util-linux CVEs in this module, use the existing
@@ -424,13 +425,23 @@ fn check_util_linux_cves(context: &ScanContext, report: &mut Report) {
     );
 
     for record in cvedb::UTIL_LINUX_CVES {
+        let (patch, patch_reason) = validation::resolve_patch(
+            context,
+            "util-linux",
+            record.id,
+            package_version.as_ref(),
+            &changelog,
+        );
+
         let state = ComponentState::new(
             "util-linux",
             Some(version),
             format!("package {package_text}; upstream {upstream_text}"),
         )
         .with_reachability(reachability, reachability_reason.clone())
-        .with_patch(patch, patch_reason.clone());
+        .with_patch(patch, patch_reason)
+        .with_package(package_version.clone(), format!("native package {package_text}"))
+        .with_context(context);
 
         validation::emit_cve(
             report,

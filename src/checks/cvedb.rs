@@ -968,14 +968,84 @@ pub const ADVISORIES: &[Advisory] = &[
         cve: "CVE-2023-4911",
         fixed: "2.35-0ubuntu3.4",
     },
+    // Ubuntu security tracker for 22.04 LTS (jammy): glibc is fixed in
+    // 2.35-0ubuntu3.7. Do not use the later Debian revision, which does not
+    // describe the Ubuntu package stream.
     Advisory {
         distro: Distro::Ubuntu,
         release: "jammy",
         component: "glibc",
         cve: "CVE-2024-2961",
-        fixed: "2.35-0ubuntu3.8",
+        fixed: "2.35-0ubuntu3.7",
+    },
+    // Ubuntu USN-6859-1 fixed CVE-2024-6387 for 22.04 LTS.
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2024-6387",
+        fixed: "1:8.9p1-3ubuntu0.10",
+    },
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2023-38408",
+        fixed: "1:8.9p1-3ubuntu0.3",
+    },
+    // Ubuntu fixed Terrapin (CVE-2023-48795) in 1:8.9p1-3ubuntu0.5 for
+    // 22.04 LTS; .6 belongs to a different update stream.
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2023-48795",
+        fixed: "1:8.9p1-3ubuntu0.5",
     },
 ];
+
+/// A vendor notice that a specific distribution release is not affected.
+///
+/// "Not affected" is positive vendor evidence and must not be confused with a
+/// missing advisory. For example, Ubuntu marks CVE-2024-6409 as not affected
+/// on 22.04 LTS because the affected OpenSSH cleanup code only existed in
+/// 8.7p1 and 8.8p1, yet the generic upstream range still covers 8.9p1.
+pub struct NotAffectedAdvisory {
+    pub distro: Distro,
+    pub release: &'static str,
+    pub component: &'static str,
+    pub cve: &'static str,
+}
+
+pub const NOT_AFFECTED_ADVISORIES: &[NotAffectedAdvisory] = &[
+    NotAffectedAdvisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2024-6409",
+    },
+    NotAffectedAdvisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "glibc",
+        cve: "CVE-2023-6246",
+    },
+];
+
+/// True when the vendor explicitly marks this release as not affected.
+pub fn builtin_not_affected_for_release(
+    distro: Distro,
+    release: &str,
+    component: &str,
+    cve: &str,
+) -> bool {
+    return NOT_AFFECTED_ADVISORIES.iter().any(|advisory| {
+        advisory.distro == distro
+            && advisory.release.eq_ignore_ascii_case(release)
+            && advisory.component.eq_ignore_ascii_case(component)
+            && advisory.cve.eq_ignore_ascii_case(cve)
+    });
+}
 
 /// Release-aware lookup for a built-in advisory fixed version.
 pub fn builtin_advisory_for_release(
@@ -992,9 +1062,13 @@ pub fn builtin_advisory_for_release(
     }).map(|advisory| advisory.fixed)
 }
 
-/// Compatibility lookup for existing callers. Resolve the local distribution
-/// release from `/etc/os-release` so a release-specific fixed version is never
-/// applied to a different Debian/Ubuntu release.
+/// Compatibility lookup for callers that do not hold a `ScanContext`. Resolve
+/// the local distribution release from `/etc/os-release` so a release-specific
+/// fixed version is never applied to a different Debian/Ubuntu release.
+///
+/// The validation path uses `builtin_advisory_for_release` with the codename
+/// captured in `ScanContext` so tests and callers can inject a release.
+#[allow(dead_code)]
 pub fn builtin_advisory(distro: Distro, component: &str, cve: &str) -> Option<&'static str> {
     let text = fs::read_to_string("/etc/os-release").ok()?;
     let release = parse_os_release_codename(&text)?;
