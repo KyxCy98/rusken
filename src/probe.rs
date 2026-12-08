@@ -18,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 /// The outcome of a single system probe.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Probe<T> {
     Value(T),
     Absent,
@@ -27,8 +27,6 @@ pub enum Probe<T> {
 }
 
 impl<T> Probe<T> {
-    /// Convenience predicate retained for probe consumers and tests.
-    #[allow(dead_code)]
     pub fn is_absent(&self) -> bool {
         match self {
             Probe::Absent => return true,
@@ -88,10 +86,12 @@ pub fn metadata(path: &str) -> Probe<fs::Metadata> {
     match fs::metadata(path) {
         Ok(metadata) => return Probe::Value(metadata),
         Err(error) => {
-            return match error.kind() {
-                io::ErrorKind::NotFound => Probe::Absent,
-                io::ErrorKind::PermissionDenied => Probe::Denied,
-                _ => Probe::Error(error.to_string()),
+            let classified = classify_file_error(&error);
+            return match classified {
+                Probe::Absent => Probe::Absent,
+                Probe::Denied => Probe::Denied,
+                Probe::Error(message) => Probe::Error(message),
+                Probe::Value(_) => Probe::Absent,
             };
         }
     }
@@ -117,21 +117,16 @@ pub fn command_stdout(program: &str, arguments: &[&str]) -> Probe<String> {
     };
 
     if output.status.success() == false {
-        return Probe::Error(format!(
-            "{program} exited with status {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Probe::Absent;
     }
 
     return Probe::Value(String::from_utf8_lossy(&output.stdout).to_string());
 }
 
-/// Run a command and merge stdout and stderr.
+/// Run a command and merge stdout and stderr, regardless of exit status.
 ///
 /// Version flags frequently write to stderr (`ssh -V` is the common example),
-/// so version probing must not discard that stream. A non-zero exit status is
-/// reported as an error instead of being presented as a successful banner.
+/// so version probing must not discard that stream.
 pub fn command_combined(program: &str, arguments: &[&str]) -> Probe<String> {
     let output = match Command::new(program).args(arguments).output() {
         Ok(output) => output,
@@ -141,15 +136,6 @@ pub fn command_combined(program: &str, arguments: &[&str]) -> Probe<String> {
     let mut text = String::new();
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-
-    if output.status.success() == false {
-        return Probe::Error(format!(
-            "{program} exited with status {}: {}",
-            output.status,
-            text.trim()
-        ));
-    }
-
     return Probe::Value(text);
 }
 
@@ -370,14 +356,11 @@ fn evaluate_userns_policy(
         (Probe::Error(error), _) | (_, Probe::Error(error)) => {
             return Probe::Error(error);
         }
+        (_, Probe::Absent) => return Probe::Absent,
     }
 }
 
 /// Report whether SELinux is currently enforcing.
-///
-/// Retained as a reusable probe. `check_selinux` reports the richer
-/// enforcement/policy-version detail directly.
-#[allow(dead_code)]
 pub fn selinux_enforcing() -> Probe<bool> {
     match read_trimmed("/sys/fs/selinux/enforce") {
         Probe::Value(value) => {
@@ -416,15 +399,7 @@ pub fn selinux_enforcing() -> Probe<bool> {
 }
 
 /// Read a package version using the native package manager.
-///
-/// A package manager reporting that the package is not installed is a
-/// definitive `Absent` answer. A permission error or an execution failure is
-/// preserved as `Denied`/`Error` so an unreadable database is never mistaken
-/// for an absent package.
 pub fn package_version(package: &str) -> Probe<String> {
-    let mut denied = false;
-    let mut last_error: Option<String> = None;
-
     match command_stdout("dpkg-query", &["-W", "-f=${Version}", package]) {
         Probe::Value(text) => {
             let version = text.trim();
@@ -432,35 +407,17 @@ pub fn package_version(package: &str) -> Probe<String> {
                 return Probe::Value(version.to_string());
             }
         }
-        Probe::Denied => denied = true,
-        Probe::Error(error) => {
-            if query_reports_missing(&error) == false {
-                last_error = Some(format!("dpkg-query: {error}"));
-            }
-        }
-        Probe::Absent => {}
+        _ => {}
     }
 
-    // EEVR preserves epoch, version, and release instead of dropping the
-    // distribution revision. RPM prints "(none)" for an absent epoch.
-    match command_stdout(
-        "rpm",
-        &["-q", "--qf", "%{EPOCHNUM}:%{VERSION}-%{RELEASE}", package],
-    ) {
+    match command_stdout("rpm", &["-q", "--qf", "%{VERSION}", package]) {
         Probe::Value(text) => {
             let version = text.trim();
             if version.is_empty() == false && version.contains("not installed") == false {
-                let normalized = version.strip_prefix("(none):").unwrap_or(version);
-                return Probe::Value(normalized.to_string());
+                return Probe::Value(version.to_string());
             }
         }
-        Probe::Denied => denied = true,
-        Probe::Error(error) => {
-            if query_reports_missing(&error) == false {
-                last_error = Some(format!("rpm: {error}"));
-            }
-        }
-        Probe::Absent => {}
+        _ => {}
     }
 
     match command_stdout("pacman", &["-Q", package]) {
@@ -471,42 +428,13 @@ pub fn package_version(package: &str) -> Probe<String> {
                 return Probe::Value(version.to_string());
             }
         }
-        Probe::Denied => denied = true,
-        Probe::Error(error) => {
-            if query_reports_missing(&error) == false {
-                last_error = Some(format!("pacman: {error}"));
-            }
-        }
-        Probe::Absent => {}
-    }
-
-    if denied {
-        return Probe::Denied;
-    }
-
-    if let Some(error) = last_error {
-        return Probe::Error(error);
+        _ => {}
     }
 
     return Probe::Absent;
 }
 
-/// Recognize the "package is not installed" answer that package managers
-/// return through a non-zero exit status.
-fn query_reports_missing(message: &str) -> bool {
-    let lowered = message.to_ascii_lowercase();
-    return lowered.contains("no packages found")
-        || lowered.contains("not installed")
-        || lowered.contains("was not found")
-        || lowered.contains("not found in database")
-        || lowered.contains("target not found");
-}
-
-/// Read the glibc version from the runtime linker.
-///
-/// Retained as a fallback probe; the glibc check prefers native package
-/// metadata so the full distribution revision is preserved.
-#[allow(dead_code)]
+/// Read the glibc version.
 pub fn glibc_version() -> Probe<String> {
     match command_stdout("getconf", &["GNU_LIBC_VERSION"]) {
         Probe::Value(text) => {
@@ -532,10 +460,6 @@ pub fn glibc_version() -> Probe<String> {
 }
 
 /// Read the polkit version.
-///
-/// Retained as a fallback probe; the polkit check prefers native package
-/// metadata so the full distribution revision is preserved.
-#[allow(dead_code)]
 pub fn polkit_version() -> Probe<String> {
     match binary_version("pkexec", &["--version"]) {
         Probe::Value(version) => return Probe::Value(version),
@@ -574,10 +498,6 @@ pub fn is_setuid(path: &str) -> Probe<bool> {
 }
 
 /// Report whether a process with the given command name is running.
-///
-/// Retained as a reusable probe. The hardening check has its own helper that
-/// also captures the matched PID for evidence.
-#[allow(dead_code)]
 pub fn process_running(name: &str) -> Probe<bool> {
     let directory = match fs::read_dir("/proc") {
         Ok(directory) => directory,
@@ -615,9 +535,6 @@ pub fn process_running(name: &str) -> Probe<bool> {
 }
 
 /// Report whether a filesystem type is currently mounted.
-///
-/// Retained as a reusable probe and exercised by tests.
-#[allow(dead_code)]
 pub fn mount_present(fstype: &str) -> Probe<bool> {
     let text = match read_text("/proc/mounts") {
         Probe::Value(text) => text,
@@ -644,10 +561,6 @@ pub fn mount_present(fstype: &str) -> Probe<bool> {
 }
 
 /// Report whether a device entry with the given prefix exists under /dev.
-///
-/// Retained as a reusable probe; kernel checks use `first_device` when they
-/// need the concrete path for evidence.
-#[allow(dead_code)]
 pub fn device_present(prefix: &str) -> Probe<bool> {
     let directory = match fs::read_dir("/dev") {
         Ok(directory) => directory,
@@ -763,27 +676,12 @@ pub fn package_changelog_any(packages: &[&str]) -> Probe<String> {
     return Probe::Absent;
 }
 
-/// Look up a distro advisory entry from a local, administrator-updatable table.
+/// Look up a release-specific distro advisory for a kernel CVE.
 ///
-/// The table is a tab-separated file with the columns
-/// `distro<TAB>component<TAB>cve<TAB>fixed_version`. Keeping it on disk lets the
-/// advisory data be refreshed without rebuilding Rusken.
-/// Legacy release-agnostic local advisory lookup.
-///
-/// Retained for callers that only have four-column tables. New code must use
-/// `advisory_file_entry_release` so a fixed version cannot cross releases.
-#[allow(dead_code)]
-pub fn advisory_file_entry(distro: &str, component: &str, cve: &str) -> Probe<String> {
-    return advisory_file_entry_release(distro, "", component, cve);
-}
-
-/// Release-aware local advisory lookup.
-///
-/// The legacy four-column table
-/// `distro<TAB>component<TAB>cve<TAB>fixed_version` applies to every release of
-/// that distribution. A five-column row adds a release codename; when the
-/// caller knows the codename, only the matching row is accepted. This prevents
-/// a fixed version from one Debian or Ubuntu release being applied to another.
+/// Kernel package EVRs can differ between releases of the same distribution.
+/// This strict lookup therefore expects
+/// `distro<TAB>version_id<TAB>component<TAB>cve<TAB>fixed_version` and does not
+/// accept the older release-agnostic four-column format.
 pub fn advisory_file_entry_release(
     distro: &str,
     release: &str,
@@ -795,20 +693,90 @@ pub fn advisory_file_entry_release(
         "/usr/share/rusken/advisories.tsv",
     ];
 
-    let mut denied = false;
-    let mut last_error: Option<String> = None;
+    for path in paths {
+        let text = match read_text(path) {
+            Probe::Value(text) => text,
+            Probe::Denied => return Probe::Denied,
+            Probe::Error(error) => return Probe::Error(error),
+            Probe::Absent => continue,
+        };
+
+        if let Some(value) = parse_release_advisory_entry(
+            &text,
+            distro,
+            release,
+            component,
+            cve,
+        ) {
+            return Probe::Value(value);
+        }
+    }
+
+    return Probe::Absent;
+}
+
+/// Backwards-compatible alias for callers using the earlier helper name.
+pub fn advisory_file_entry_for_release(
+    distro: &str,
+    release: &str,
+    component: &str,
+    cve: &str,
+) -> Probe<String> {
+    return advisory_file_entry_release(distro, release, component, cve);
+}
+
+fn parse_release_advisory_entry(
+    text: &str,
+    distro: &str,
+    release: &str,
+    component: &str,
+    cve: &str,
+) -> Option<String> {
+    if release.trim().is_empty() {
+        return None;
+    }
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let fields: Vec<&str> = trimmed.split('\t').collect();
+        if fields.len() < 5
+            || fields[0].eq_ignore_ascii_case(distro) == false
+            || fields[1].eq_ignore_ascii_case(release) == false
+            || fields[2].eq_ignore_ascii_case(component) == false
+            || fields[3].eq_ignore_ascii_case(cve) == false
+        {
+            continue;
+        }
+
+        let fixed = fields[4].trim();
+        if fixed.is_empty() == false {
+            return Some(fixed.to_string());
+        }
+    }
+
+    return None;
+}
+
+/// Look up a distro advisory entry from a local, administrator-updatable table.
+///
+/// The table is a tab-separated file with the columns
+/// `distro<TAB>component<TAB>cve<TAB>fixed_version`. Keeping it on disk lets the
+/// advisory data be refreshed without rebuilding Rusken.
+pub fn advisory_file_entry(distro: &str, component: &str, cve: &str) -> Probe<String> {
+    let paths = [
+        "/etc/rusken/advisories.tsv",
+        "/usr/share/rusken/advisories.tsv",
+    ];
 
     for path in paths {
         let text = match read_text(path) {
             Probe::Value(text) => text,
-            Probe::Denied => {
-                denied = true;
-                continue;
-            }
-            Probe::Error(error) => {
-                last_error = Some(error);
-                continue;
-            }
+            Probe::Denied => return Probe::Denied,
+            Probe::Error(error) => return Probe::Error(error),
             Probe::Absent => continue,
         };
 
@@ -835,27 +803,8 @@ pub fn advisory_file_entry_release(
                 continue;
             }
 
-            let row_release = fields.get(4).map(|value| value.trim()).unwrap_or("");
-            if row_release.is_empty() == false {
-                // A release-specific row must never be applied when the
-                // running release is unknown or different, otherwise a fixed
-                // version from one Debian/Ubuntu release could mask a
-                // vulnerable package on another.
-                if release.is_empty() || row_release.eq_ignore_ascii_case(release) == false {
-                    continue;
-                }
-            }
-
             return Probe::Value(fields[3].trim().to_string());
         }
-    }
-
-    if denied {
-        return Probe::Denied;
-    }
-
-    if let Some(error) = last_error {
-        return Probe::Error(error);
     }
 
     return Probe::Absent;
@@ -863,6 +812,23 @@ pub fn advisory_file_entry_release(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_advisory_lookup_requires_exact_distro_release() {
+        let text = concat!(
+            "# distro\trelease\tcomponent\tcve\tfixed\n",
+            "ubuntu\t24.04\tlinux-kernel\tCVE-2026-0001\t6.8.0-60.63\n",
+            "ubuntu\t22.04\tlinux-kernel\tCVE-2026-0001\t5.15.0-120.130\n",
+        );
+        assert_eq!(
+            parse_release_advisory_entry(text, "ubuntu", "24.04", "linux-kernel", "CVE-2026-0001"),
+            Some(String::from("6.8.0-60.63"))
+        );
+        assert_eq!(
+            parse_release_advisory_entry(text, "ubuntu", "20.04", "linux-kernel", "CVE-2026-0001"),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]

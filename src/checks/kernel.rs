@@ -4,12 +4,13 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 
 use crate::cve::Version;
 use crate::engine::{Check, Distro, ScanContext};
 use crate::probe;
 use crate::report::{Report, Severity};
-use crate::validation::{self, Reachability};
+use crate::validation::{self, PatchState, Reachability};
 
 use super::cvedb;
 
@@ -102,6 +103,7 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     check_tainted(report);
     check_attack_surface(report);
     check_cpu_mitigations(report);
+    check_cpu_runtime_identity(report);
     check_kernel_mitigations(&config, &cmdline, report);
     check_backport(context, &identity.release, report);
     check_cves(context, &identity.release, &config, report);
@@ -886,45 +888,316 @@ fn check_filesystem_protections(report: &mut Report) {
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CpuMitigationStatus {
+    NotAffected,
+    Mitigated,
+    Vulnerable,
+    Unknown,
+    Other,
+}
+
+fn classify_cpu_mitigation_status(value: &str) -> CpuMitigationStatus {
+    let lower = value.trim().to_ascii_lowercase();
+
+    // Kernel vulnerability files may append residual exposure information to
+    // a mitigation string, for example "Mitigation: ...; SMT vulnerable".
+    // Explicit negative status should not be confused with a positive
+    // vulnerability marker.
+    if lower.starts_with("not vulnerable") {
+        return CpuMitigationStatus::NotAffected;
+    }
+
+    // Explicit vulnerability evidence must take precedence over an unknown
+    // qualifier elsewhere in the same status line. Do not match the generic
+    // phrase "no mitigations": Linux also uses it with an Unknown status.
+    if lower.contains("vulnerable")
+        || lower.contains("no microcode")
+        || lower.starts_with("mitigation: none")
+        || lower.contains("not mitigated")
+    {
+        return CpuMitigationStatus::Vulnerable;
+    }
+
+    if lower.is_empty()
+        || lower.starts_with("unknown")
+        || lower.contains("host state unknown")
+    {
+        return CpuMitigationStatus::Unknown;
+    }
+
+    if lower == "not affected" || lower.starts_with("not affected ") {
+        return CpuMitigationStatus::NotAffected;
+    }
+
+    if lower.starts_with("mitigation:") || lower.starts_with("mitigated") {
+        return CpuMitigationStatus::Mitigated;
+    }
+
+    return CpuMitigationStatus::Other;
+}
+
 fn check_cpu_mitigations(report: &mut Report) {
     let directory = Path::new("/sys/devices/system/cpu/vulnerabilities");
     if directory.is_dir() == false {
-        report.info("kernel", "cpu_mitigations", "CPU vulnerability sysfs interface is not present");
+        report.info(
+            "kernel",
+            "cpu_mitigations",
+            "CPU vulnerability sysfs interface is not present; hardware vulnerability state is not inferred from CPU model or kernel version",
+        );
         return;
     }
 
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
-            report.inaccessible("kernel", "cpu_mitigations", format!("cannot enumerate vulnerability status: {error}"));
+            report.inaccessible(
+                "kernel",
+                "cpu_mitigations",
+                format!("cannot enumerate vulnerability status: {error}"),
+            );
             return;
         }
     };
 
     let mut inspected = 0usize;
+    let mut vulnerable = 0usize;
+    let mut mitigated = 0usize;
+    let mut not_affected = 0usize;
+    let mut unknown = 0usize;
+    let mut unreadable = 0usize;
+
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let text = match fs::read_to_string(entry.path()) {
             Ok(text) => text,
-            Err(_) => continue,
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
         };
+
         inspected += 1;
         let value = text.trim();
-        let lower = value.to_ascii_lowercase();
-
-        if lower == "not affected" || lower.starts_with("mitigation:") || lower.starts_with("mitigated") {
-            report.clean("kernel", "cpu_mitigation", format!("{name}: {value}"));
-        } else if lower == "vulnerable" || lower.starts_with("vulnerable:") {
-            report.suspected(Severity::High, "kernel", "cpu_mitigation", format!("{name}: {value}"));
-        } else if lower.starts_with("unknown") {
-            report.unverified(Severity::Medium, "kernel", "cpu_mitigation", format!("{name}: {value}"));
-        } else {
-            report.info("kernel", "cpu_mitigation", format!("{name}: unclassified kernel status: {value}"));
+        match classify_cpu_mitigation_status(value) {
+            CpuMitigationStatus::NotAffected => {
+                not_affected += 1;
+                report.clean("kernel", "cpu_mitigation", format!("{name}: {value}"));
+            }
+            CpuMitigationStatus::Mitigated => {
+                mitigated += 1;
+                report.info(
+                    "kernel",
+                    "cpu_mitigation",
+                    format!("{name}: kernel reports an active mitigation: {value}"),
+                );
+            }
+            CpuMitigationStatus::Vulnerable => {
+                vulnerable += 1;
+                report.suspected(
+                    Severity::High,
+                    "kernel",
+                    "cpu_mitigation",
+                    format!("{name}: {value}; kernel-reported residual CPU vulnerability requires review"),
+                );
+            }
+            CpuMitigationStatus::Unknown => {
+                unknown += 1;
+                report.unverified(
+                    Severity::Medium,
+                    "kernel",
+                    "cpu_mitigation",
+                    format!("{name}: {value}"),
+                );
+            }
+            CpuMitigationStatus::Other => {
+                report.info(
+                    "kernel",
+                    "cpu_mitigation",
+                    format!("{name}: unclassified kernel status: {value}"),
+                );
+            }
         }
     }
 
     if inspected == 0 {
-        report.unverified(Severity::Low, "kernel", "cpu_mitigations", "no CPU vulnerability status files could be read");
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "cpu_mitigations",
+            "no CPU vulnerability status files could be read",
+        );
+    } else {
+        report.info(
+            "kernel",
+            "cpu_mitigation_summary",
+            format!(
+                "inspected={inspected}; not_affected={not_affected}; mitigated={mitigated}; residual_vulnerable={vulnerable}; unknown={unknown}; unreadable={unreadable}"
+            ),
+        );
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CpuInfoSummary {
+    logical_cpus: usize,
+    vendors: Vec<String>,
+    model_names: Vec<String>,
+    families: Vec<String>,
+    models: Vec<String>,
+    microcode_versions: Vec<String>,
+    x86_cpus_without_microcode: usize,
+}
+
+fn push_unique(values: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if values.iter().any(|existing| existing == trimmed) == false {
+        values.push(trimmed.to_string());
+    }
+}
+
+fn consume_cpuinfo_record(record: &HashMap<String, String>, summary: &mut CpuInfoSummary) {
+    let is_cpu_record = record.contains_key("processor")
+        || record.contains_key("model name")
+        || record.contains_key("vendor_id")
+        || record.contains_key("CPU implementer");
+    if is_cpu_record == false {
+        return;
+    }
+
+    summary.logical_cpus += 1;
+
+    if let Some(value) = record.get("vendor_id") {
+        push_unique(&mut summary.vendors, value);
+    }
+    if let Some(value) = record.get("model name") {
+        push_unique(&mut summary.model_names, value);
+    }
+    if let Some(value) = record.get("cpu family") {
+        push_unique(&mut summary.families, value);
+    }
+    if let Some(value) = record.get("model") {
+        push_unique(&mut summary.models, value);
+    }
+
+    let is_x86 = record.contains_key("vendor_id") || record.contains_key("cpu family");
+    match record.get("microcode") {
+        Some(value) if value.trim().is_empty() == false => {
+            push_unique(&mut summary.microcode_versions, value);
+        }
+        _ if is_x86 => {
+            summary.x86_cpus_without_microcode += 1;
+        }
+        _ => {}
+    }
+}
+
+fn parse_cpuinfo_summary(text: &str) -> CpuInfoSummary {
+    let mut summary = CpuInfoSummary::default();
+    let mut record: HashMap<String, String> = HashMap::new();
+
+    for line in text.lines().chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if record.is_empty() == false {
+                consume_cpuinfo_record(&record, &mut summary);
+                record.clear();
+            }
+            continue;
+        }
+
+        if let Some((key, value)) = trimmed.split_once(':') {
+            record.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+
+    return summary;
+}
+
+fn check_cpu_runtime_identity(report: &mut Report) {
+    let text = match fs::read_to_string("/proc/cpuinfo") {
+        Ok(text) => text,
+        Err(error) => {
+            report.inaccessible(
+                "kernel",
+                "cpu_identity",
+                format!("cannot read /proc/cpuinfo: {error}"),
+            );
+            return;
+        }
+    };
+
+    let summary = parse_cpuinfo_summary(&text);
+    if summary.logical_cpus == 0 {
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "cpu_identity",
+            "/proc/cpuinfo was readable but no CPU records could be parsed",
+        );
+    } else {
+        report.info(
+            "kernel",
+            "cpu_identity",
+            format!(
+                "logical_cpus={}; vendor={}; model_name={}; family={}; model={}",
+                summary.logical_cpus,
+                if summary.vendors.is_empty() { "unknown".to_string() } else { summary.vendors.join(", ") },
+                if summary.model_names.is_empty() { "unknown".to_string() } else { summary.model_names.join(" | ") },
+                if summary.families.is_empty() { "unknown".to_string() } else { summary.families.join(", ") },
+                if summary.models.is_empty() { "unknown".to_string() } else { summary.models.join(", ") },
+            ),
+        );
+    }
+
+    if summary.microcode_versions.is_empty() {
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "cpu_microcode",
+            "no microcode revision was exposed in /proc/cpuinfo; this alone does not prove missing microcode or CPU vulnerability",
+        );
+    } else if summary.x86_cpus_without_microcode > 0 {
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "cpu_microcode",
+            format!(
+                "microcode revisions={} but {} x86 CPU record(s) did not expose a revision; heterogeneous or virtualized CPU presentation may affect visibility",
+                summary.microcode_versions.join(", "),
+                summary.x86_cpus_without_microcode
+            ),
+        );
+    } else {
+        report.info(
+            "kernel",
+            "cpu_microcode",
+            format!(
+                "microcode revision(s) exposed by the running kernel: {}",
+                summary.microcode_versions.join(", ")
+            ),
+        );
+    }
+
+    match fs::read_to_string("/sys/devices/system/cpu/smt/active") {
+        Ok(value) => match value.trim() {
+            "1" => report.info("kernel", "smt", "SMT is active according to the kernel sysfs interface"),
+            "0" => report.info("kernel", "smt", "SMT is inactive according to the kernel sysfs interface"),
+            other => report.unverified(Severity::Low, "kernel", "smt", format!("unrecognized SMT active state: {other}")),
+        },
+        Err(_) => report.info(
+            "kernel",
+            "smt",
+            "SMT active-state sysfs interface is unavailable; state is not inferred",
+        ),
+    }
+
+    match fs::read_to_string("/sys/devices/system/cpu/smt/control") {
+        Ok(value) => report.info("kernel", "smt_control", format!("kernel SMT control policy: {}", value.trim())),
+        Err(_) => report.info("kernel", "smt_control", "SMT control policy is not exposed by this kernel"),
     }
 }
 
@@ -1129,6 +1402,377 @@ fn check_backport(context: &ScanContext, release: &str, report: &mut Report) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct KernelPackageEvidence {
+    package_name: Option<String>,
+    package_version: Option<String>,
+    package_source: String,
+    changelog: probe::Probe<String>,
+}
+
+fn kernel_package_candidates(context: &ScanContext, release: &str) -> Vec<String> {
+    let mut packages: Vec<String> = Vec::new();
+
+    match context.distro {
+        Distro::Ubuntu | Distro::Debian => {
+            packages.push(format!("linux-image-{release}"));
+            packages.push(format!("linux-image-unsigned-{release}"));
+        }
+        Distro::Fedora => {
+            packages.push(String::from("kernel-core"));
+            packages.push(String::from("kernel"));
+        }
+        Distro::Arch => {
+            // pkgbase identifies the package family that installed the module
+            // tree for this exact uname release, including custom kernel builds.
+            let pkgbase_path = format!("/usr/lib/modules/{release}/pkgbase");
+            let pkgbase = fs::read_to_string(&pkgbase_path)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| value.is_empty() == false);
+
+            if let Some(package) = pkgbase {
+                packages.push(package);
+            } else {
+                let lower = release.to_ascii_lowercase();
+                if lower.contains("zen") {
+                    packages.push(String::from("linux-zen"));
+                } else if lower.contains("hardened") {
+                    packages.push(String::from("linux-hardened"));
+                } else if lower.contains("lts") {
+                    packages.push(String::from("linux-lts"));
+                } else {
+                    packages.push(String::from("linux"));
+                }
+            }
+        }
+        Distro::Other => {
+            packages.push(format!("linux-image-{release}"));
+            packages.push(String::from("kernel-core"));
+            packages.push(String::from("kernel"));
+        }
+    }
+
+    return packages;
+}
+
+fn rpm_evr_matches_kernel_release(evr: &str, release: &str) -> bool {
+    let mut version_release = evr.trim();
+    if let Some((epoch, rest)) = version_release.split_once(':') {
+        if epoch.is_empty() == false && epoch.chars().all(|character| character.is_ascii_digit()) {
+            version_release = rest;
+        }
+    }
+
+    if release == version_release {
+        return true;
+    }
+
+    // uname appends the architecture to many RPM kernel releases, while the
+    // package EVR normally does not (for example .x86_64).
+    if let Some(suffix) = release.strip_prefix(version_release) {
+        if suffix.starts_with('.') || suffix.starts_with('+') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+fn read_kernel_package_version(
+    distro: Distro,
+    release: &str,
+    package: &str,
+) -> probe::Probe<String> {
+    if distro == Distro::Arch {
+        // The currently installed meta-package can be newer than a kernel that
+        // is still running before reboot. Require pacman to confirm that the
+        // release-specific module tree belongs to this exact package first.
+        let pkgbase_path = format!("/usr/lib/modules/{release}/pkgbase");
+        let ownership = match probe::command_stdout("pacman", &["-Qo", &pkgbase_path]) {
+            probe::Probe::Value(output) => output,
+            probe::Probe::Absent => {
+                return probe::Probe::Error(format!(
+                    "pacman could not establish package ownership for {pkgbase_path}"
+                ));
+            }
+            probe::Probe::Denied => return probe::Probe::Denied,
+            probe::Probe::Error(error) => return probe::Probe::Error(error),
+        };
+
+        match pacman_owned_package(&ownership) {
+            Some(owner) if owner == package => return probe::package_version(package),
+            Some(owner) => {
+                return probe::Probe::Error(format!(
+                    "running kernel module tree is owned by {owner}, not candidate package {package}"
+                ));
+            }
+            None => {
+                return probe::Probe::Error(format!(
+                    "cannot parse pacman ownership result for {pkgbase_path}"
+                ));
+            }
+        }
+    }
+
+    if distro == Distro::Fedora {
+        // A machine can keep multiple kernel-core RPMs installed. Query every
+        // EVR and select only the one matching uname -r; taking the first RPM
+        // result could accidentally validate a different, non-running kernel.
+        let output = match probe::command_stdout(
+            "rpm",
+            &[
+                "-q",
+                "--qf",
+                "%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n",
+                package,
+            ],
+        ) {
+            probe::Probe::Value(output) => output,
+            probe::Probe::Absent => return probe::Probe::Absent,
+            probe::Probe::Denied => return probe::Probe::Denied,
+            probe::Probe::Error(error) => return probe::Probe::Error(error),
+        };
+
+        for evr in output.lines() {
+            if rpm_evr_matches_kernel_release(evr, release) {
+                return probe::Probe::Value(evr.trim().to_string());
+            }
+        }
+
+        return probe::Probe::Error(format!(
+            "no installed {package} EVR matched running kernel release {release}"
+        ));
+    }
+
+    return probe::package_version(package);
+}
+
+fn pacman_owned_package(output: &str) -> Option<&str> {
+    let (_, owner_and_version) = output.split_once(" is owned by ")?;
+    return owner_and_version.split_whitespace().next();
+}
+
+fn read_kernel_package_changelog(
+    distro: Distro,
+    package: Option<&str>,
+) -> probe::Probe<String> {
+    // Fedora's shared kernel-core documentation can describe multiple
+    // concurrently installed kernel builds. Do not treat a cumulative or
+    // ambiguous changelog as proof for the particular kernel currently booted.
+    if distro == Distro::Fedora {
+        return probe::Probe::Absent;
+    }
+
+    match package {
+        Some(package) => return probe::package_changelog(package),
+        None => return probe::Probe::Absent,
+    }
+}
+
+fn inspect_kernel_package(context: &ScanContext, release: &str) -> KernelPackageEvidence {
+    let candidates = kernel_package_candidates(context, release);
+    let mut package_name: Option<String> = None;
+    let mut package_version: Option<String> = None;
+
+    for package in &candidates {
+        match read_kernel_package_version(context.distro, release, package) {
+            probe::Probe::Value(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() == false {
+                    package_name = Some(package.clone());
+                    package_version = Some(trimmed.to_string());
+                    break;
+                }
+            }
+            probe::Probe::Absent => {}
+            probe::Probe::Denied => {}
+            probe::Probe::Error(_) => {}
+        }
+    }
+
+    let package_source = match (&package_name, &package_version) {
+        (Some(name), Some(version)) => format!(
+            "native package manager reported installed running-kernel package {name}={version}"
+        ),
+        _ => format!(
+            "no installed package version could be mapped confidently to running kernel release {release}; candidates tried: {}",
+            candidates.join(", ")
+        ),
+    };
+
+    let changelog = read_kernel_package_changelog(context.distro, package_name.as_deref());
+
+    return KernelPackageEvidence {
+        package_name,
+        package_version,
+        package_source,
+        changelog,
+    };
+}
+
+fn native_package_version_at_least(
+    distro: Distro,
+    installed: &str,
+    fixed: &str,
+) -> Option<bool> {
+    match distro {
+        Distro::Ubuntu | Distro::Debian => {
+            let ge = Command::new("dpkg")
+                .args(["--compare-versions", installed, "ge", fixed])
+                .output()
+                .ok()?;
+            if ge.status.success() {
+                return Some(true);
+            }
+
+            let lt = Command::new("dpkg")
+                .args(["--compare-versions", installed, "lt", fixed])
+                .output()
+                .ok()?;
+            if lt.status.success() {
+                return Some(false);
+            }
+
+            return None;
+        }
+        Distro::Fedora => {
+            // rpmdev-vercmp uses RPM's own EVR comparison implementation.
+            // Exit 0 = equal, 11 = first argument newer, 12 = second newer.
+            let output = Command::new("rpmdev-vercmp")
+                .args([installed, fixed])
+                .output()
+                .ok()?;
+            match output.status.code() {
+                Some(0) | Some(11) => return Some(true),
+                Some(12) => return Some(false),
+                _ => return None,
+            }
+        }
+        Distro::Arch => {
+            let output = probe::command_stdout("vercmp", &[installed, fixed]);
+            match output {
+                probe::Probe::Value(value) => match value.trim().parse::<i32>() {
+                    Ok(ordering) => return Some(ordering >= 0),
+                    Err(_) => return None,
+                },
+                _ => return None,
+            }
+        }
+        Distro::Other => return None,
+    }
+}
+
+fn changelog_mentions_cve(changelog: &probe::Probe<String>, cve_id: &str) -> bool {
+    match changelog {
+        probe::Probe::Value(text) => return text.contains(cve_id),
+        _ => return false,
+    }
+}
+
+fn resolve_kernel_patch_state(
+    context: &ScanContext,
+    cve_id: &str,
+    package: &KernelPackageEvidence,
+) -> (PatchState, String) {
+    let fixed_version = match probe::advisory_file_entry_release(
+        context.distro.label(),
+        &context.os_release.version_id,
+        "linux-kernel",
+        cve_id,
+    ) {
+        probe::Probe::Value(value) => Some(value),
+        probe::Probe::Absent => cvedb::builtin_advisory(
+            context.distro,
+            "linux-kernel",
+            cve_id,
+        )
+        .map(|value| value.to_string()),
+        probe::Probe::Denied => {
+            return (
+                PatchState::Unknown,
+                "local kernel advisory table is not readable".to_string(),
+            );
+        }
+        probe::Probe::Error(error) => {
+            return (
+                PatchState::Unknown,
+                format!("local kernel advisory lookup failed: {error}"),
+            );
+        }
+    };
+
+    if let Some(fixed) = fixed_version {
+        let installed = match package.package_version.as_deref() {
+            Some(value) => value,
+            None => {
+                if changelog_mentions_cve(&package.changelog, cve_id) {
+                    return (
+                        PatchState::Patched,
+                        format!("installed kernel package changelog references {cve_id}; package version was unavailable"),
+                    );
+                }
+                return (
+                    PatchState::Unknown,
+                    format!("advisory fixed version {fixed} is known, but the running kernel package version could not be read"),
+                );
+            }
+        };
+
+        match native_package_version_at_least(context.distro, installed, &fixed) {
+            Some(true) => {
+                return (
+                    PatchState::Patched,
+                    format!(
+                        "{}={installed} is at or above vendor advisory fixed version {fixed}",
+                        package.package_name.as_deref().unwrap_or("kernel package")
+                    ),
+                );
+            }
+            Some(false) => {
+                return (
+                    PatchState::Unpatched,
+                    format!(
+                        "{}={installed} is below vendor advisory fixed version {fixed}",
+                        package.package_name.as_deref().unwrap_or("kernel package")
+                    ),
+                );
+            }
+            None => {
+                if changelog_mentions_cve(&package.changelog, cve_id) {
+                    return (
+                        PatchState::Patched,
+                        format!("installed kernel package changelog references {cve_id}; native version comparator was unavailable"),
+                    );
+                }
+                return (
+                    PatchState::Unknown,
+                    format!(
+                        "advisory fixed version {fixed} is known, but native {} version comparison was unavailable or inconclusive",
+                        context.distro.label()
+                    ),
+                );
+            }
+        }
+    }
+
+    if changelog_mentions_cve(&package.changelog, cve_id) {
+        return (
+            PatchState::Patched,
+            format!(
+                "installed kernel package {} changelog references {cve_id}",
+                package.package_name.as_deref().unwrap_or("(package name unknown)")
+            ),
+        );
+    }
+
+    let (fallback, reason) = validation::vendor_patch_state(context, "linux-kernel");
+    return (
+        fallback,
+        format!("{reason}; no matching local advisory or changelog evidence was available"),
+    );
+}
+
 fn check_cves(
     context: &ScanContext,
     release: &str,
@@ -1142,28 +1786,52 @@ fn check_cves(
                 Severity::Medium,
                 "kernel",
                 "cve",
-                "cannot parse kernel version; CVE matching skipped",
+                "cannot parse kernel version; CVE catalog candidate matching skipped, but independent runtime posture checks were still performed",
             );
             return;
         }
     };
 
     let modules = loaded_modules();
-    let (base_patch, base_patch_reason) =
-        validation::vendor_patch_state(context, "linux-kernel");
+    let package = inspect_kernel_package(context, release);
+    match (&package.package_name, &package.package_version) {
+        (Some(name), Some(version)) => report.info(
+            "kernel",
+            "kernel_package",
+            format!("running kernel package: {name}={version}"),
+        ),
+        _ => report.unverified(
+            Severity::Low,
+            "kernel",
+            "kernel_package",
+            package.package_source.clone(),
+        ),
+    }
 
-    let mut affected = 0usize;
-    let mut open = 0usize;
+    let package_label = match (&package.package_name, &package.package_version) {
+        (Some(name), Some(version)) => Some(format!("{name}={version}")),
+        _ => None,
+    };
+
+    let mut candidates = 0usize;
+    let mut confirmed = 0usize;
+    let mut suspected = 0usize;
+    let mut unverified = 0usize;
+    let mut patched = 0usize;
+    let mut not_reachable = 0usize;
 
     for cve in cvedb::KERNEL_CVES {
+        // The upstream/branch range is only a candidate selector. It is not a
+        // final verdict; runtime reachability and vendor patch evidence below
+        // are independently evaluated for every candidate.
         if cve.affects(version) == false {
             continue;
         }
 
-        affected += 1;
+        candidates += 1;
 
         let mut reachability = Reachability::Reachable;
-        let mut reason = String::from("no additional exposure gate applies");
+        let mut reason = String::from("no additional exposure gate applies; this is not proof of exploitability");
 
         if let Some(key) = cve.config {
             match config_enabled(config, key) {
@@ -1173,7 +1841,7 @@ fn check_cves(
                 }
                 None => {
                     reachability = Reachability::Unknown;
-                    reason = format!("{key} state is unknown because the config is unavailable");
+                    reason = format!("{key} state is unknown because the running kernel config is unavailable");
                 }
                 Some(true) => {
                     reason = format!("{key} is compiled in");
@@ -1201,10 +1869,10 @@ fn check_cves(
                     }
                     None => {
                         reachability = Reachability::Unknown;
-                        reason = format!("{reason}; {module_name} module state is unknown");
+                        reason = format!("{reason}; {module_name} built-in/loaded state is unknown");
                     }
                     Some(true) => {
-                        reason = format!("{reason}; {module_name} is present as a built-in or loaded module");
+                        reason = format!("{reason}; {module_name} is built-in or currently loaded");
                     }
                 }
             }
@@ -1218,9 +1886,7 @@ fn check_cves(
                     reason = gate_reason;
                 }
                 Reachability::Unknown => {
-                    if reachability != Reachability::Unknown {
-                        reachability = Reachability::Unknown;
-                    }
+                    reachability = Reachability::Unknown;
                     reason = format!("{reason}; {gate_reason}");
                 }
                 Reachability::Reachable => {
@@ -1229,17 +1895,21 @@ fn check_cves(
             }
         }
 
+        let (patch_state, patch_reason) =
+            resolve_kernel_patch_state(context, cve.id, &package);
         let poc = validation::poc_for_gate(cve.gate);
-        let verdict = match cvedb::emit_kernel_cve(
+        let verdict = match cvedb::emit_kernel_cve_with_package(
             report,
             "kernel",
             cve,
             version,
-            format!("uname release {release}"),
+            format!("uname release {release}; used only to select candidate CVE ranges"),
             reachability,
             reason,
-            base_patch,
-            base_patch_reason.clone(),
+            patch_state,
+            patch_reason,
+            package_label.clone(),
+            package.package_source.clone(),
             &poc,
             "Apply the vendor kernel update and confirm the advisory covers this CVE",
         ) {
@@ -1248,41 +1918,37 @@ fn check_cves(
         };
 
         match verdict {
-            validation::Verdict::Confirmed => {
-                open += 1;
-            }
-            validation::Verdict::Suspected => {
-                open += 1;
-            }
-            validation::Verdict::Unverified => {
-                open += 1;
-            }
-            _ => {}
+            validation::Verdict::Confirmed => confirmed += 1,
+            validation::Verdict::Suspected => suspected += 1,
+            validation::Verdict::Unverified => unverified += 1,
+            validation::Verdict::Patched => patched += 1,
+            validation::Verdict::NotReachable => not_reachable += 1,
+            validation::Verdict::NotAffected => {}
         }
     }
 
-    if affected == 0 {
+    if candidates == 0 {
         report.info(
             "kernel",
             "cve",
-            "no release match in the local CVE table; this does not establish that the kernel has no vulnerabilities",
-        );
-    } else if open == 0 {
-        report.info(
-            "kernel",
-            "cve",
-            format!(
-                "{affected} version match(es) ruled out by config, module, or exposure evidence"
-            ),
+            "no local CVE catalog range matched this release; this is a catalog-coverage limit, not evidence that the running kernel is vulnerability-free",
         );
     }
 
     report.info(
         "kernel",
-        "cve",
-        "version matching is not exploitability validation; vendor advisories decide backports",
+        "cve_summary",
+        format!(
+            "candidate_ranges={candidates}; confirmed={confirmed}; suspected={suspected}; unverified={unverified}; patched_by_vendor_evidence={patched}; not_reachable_in_current_posture={not_reachable}"
+        ),
+    );
+    report.info(
+        "kernel",
+        "cve_method",
+        "kernel release ranges select candidates only; each candidate is separately evaluated against kernel config, module evidence, runtime exposure gates, native package-manager version comparison, local/vendor advisories, and installed package changelog evidence; missing evidence remains unknown",
     );
 }
+
 
 fn check_selftests(report: &mut Report) {
     let candidates = [
@@ -1479,6 +2145,99 @@ fn is_dpkg_installed_status(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_mitigation_parser_preserves_residual_smt_risk() {
+        assert_eq!(
+            classify_cpu_mitigation_status("Not affected"),
+            CpuMitigationStatus::NotAffected
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Mitigation: Clear Register File"),
+            CpuMitigationStatus::Mitigated
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Mitigation: Clear CPU buffers; SMT vulnerable"),
+            CpuMitigationStatus::Vulnerable
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Vulnerable: No microcode"),
+            CpuMitigationStatus::Vulnerable
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Mitigation: None"),
+            CpuMitigationStatus::Vulnerable
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Mitigation: Clear CPU buffers; SMT Host state unknown"),
+            CpuMitigationStatus::Unknown
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("SMT vulnerable; host state unknown"),
+            CpuMitigationStatus::Vulnerable
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Unknown: No mitigations"),
+            CpuMitigationStatus::Unknown
+        );
+        assert_eq!(
+            classify_cpu_mitigation_status("Not vulnerable"),
+            CpuMitigationStatus::NotAffected
+        );
+    }
+
+    #[test]
+    fn pacman_owner_parser_extracts_the_release_specific_kernel_package() {
+        assert_eq!(
+            pacman_owned_package("/usr/lib/modules/6.12.1-arch1-1/pkgbase is owned by linux 6.12.1.arch1-1"),
+            Some("linux")
+        );
+        assert_eq!(pacman_owned_package("No package owns this file"), None);
+    }
+
+    #[test]
+    fn cpuinfo_summary_collects_microcode_and_missing_records() {
+        let text = "processor : 0\nvendor_id : GenuineIntel\ncpu family : 6\nmodel : 158\nmodel name : Example CPU\nmicrocode : 0xea\n\nprocessor : 1\nvendor_id : GenuineIntel\ncpu family : 6\nmodel : 158\nmodel name : Example CPU\n";
+        let summary = parse_cpuinfo_summary(text);
+        assert_eq!(summary.logical_cpus, 2);
+        assert_eq!(summary.vendors, vec![String::from("GenuineIntel")]);
+        assert_eq!(summary.microcode_versions, vec![String::from("0xea")]);
+        assert_eq!(summary.x86_cpus_without_microcode, 1);
+    }
+
+    #[test]
+    fn rpm_package_version_must_match_running_kernel_release() {
+        assert_eq!(
+            rpm_evr_matches_kernel_release("0:6.15.4-200.fc42", "6.15.4-200.fc42.x86_64"),
+            true
+        );
+        assert_eq!(
+            rpm_evr_matches_kernel_release("0:6.15.4-199.fc42", "6.15.4-200.fc42.x86_64"),
+            false
+        );
+    }
+
+    #[test]
+    fn debian_kernel_package_comparison_uses_dpkg_semantics() {
+        if Command::new("dpkg").arg("--version").output().is_ok() {
+            assert_eq!(
+                native_package_version_at_least(
+                    Distro::Debian,
+                    "6.8.0-56.57",
+                    "6.8.0-56.56"
+                ),
+                Some(true)
+            );
+            assert_eq!(
+                native_package_version_at_least(
+                    Distro::Ubuntu,
+                    "6.8.0-56.56",
+                    "6.8.0-56.57"
+                ),
+                Some(false)
+            );
+        }
+    }
 
     #[test]
     fn parse_release() {

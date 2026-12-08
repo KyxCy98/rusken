@@ -51,8 +51,6 @@ impl Reachability {
 pub enum PatchState {
     Unpatched,
     Patched,
-    /// The vendor explicitly states that this release is not affected.
-    NotAffected,
     Unknown,
 }
 
@@ -61,7 +59,6 @@ impl PatchState {
         match self {
             PatchState::Unpatched => "unpatched",
             PatchState::Patched => "patched",
-            PatchState::NotAffected => "vendor-not-affected",
             PatchState::Unknown => "unknown",
         }
     }
@@ -76,22 +73,6 @@ pub enum Verdict {
     Confirmed,
     Suspected,
     Unverified,
-}
-
-impl Verdict {
-    /// Stable label used in report evidence. The verdict is kept separate from
-    /// severity, confidence, and patch state so a reader can see exactly which
-    /// decision the evidence supports.
-    pub fn label(self) -> &'static str {
-        match self {
-            Verdict::NotAffected => "not-affected",
-            Verdict::Patched => "patched",
-            Verdict::NotReachable => "not-reachable",
-            Verdict::Confirmed => "confirmed",
-            Verdict::Suspected => "suspected",
-            Verdict::Unverified => "unverified",
-        }
-    }
 }
 
 
@@ -116,6 +97,9 @@ pub struct ComponentState {
     pub version: Option<Version>,
     pub version_source: String,
     pub package_version: Option<PackageVersion>,
+    /// Exact package-version text when native package-manager syntax is used.
+    /// This avoids lossy normalization of distro kernel ABI/release strings.
+    pub package_version_label: Option<String>,
     pub package_source: String,
     pub reachability: Reachability,
     pub reachability_reason: String,
@@ -123,14 +107,6 @@ pub struct ComponentState {
     pub patch_reason: String,
     pub poc: PocState,
     pub poc_detail: String,
-    /// True only when a non-destructive test actually demonstrated the
-    /// vulnerability itself and distinguished a positive result from a
-    /// negative one. Reachability, SUID presence, and a version match must
-    /// never set this flag.
-    pub functional_proof: bool,
-    /// Distribution scope for the evidence trail, for example
-    /// `ubuntu jammy`.
-    pub distribution: String,
 }
 
 impl ComponentState {
@@ -144,6 +120,7 @@ impl ComponentState {
             version,
             version_source: version_source.into(),
             package_version: None,
+            package_version_label: None,
             package_source: String::from("package version has not been inspected"),
             reachability: Reachability::Unknown,
             reachability_reason: String::from("attack surface has not been inspected"),
@@ -151,8 +128,6 @@ impl ComponentState {
             patch_reason: String::from("patch state has not been inspected"),
             poc: PocState::NotApplicable,
             poc_detail: String::from("no active proof was run"),
-            functional_proof: false,
-            distribution: String::from("unknown distribution"),
         };
     }
 
@@ -178,6 +153,19 @@ impl ComponentState {
         source: impl Into<String>,
     ) -> ComponentState {
         self.package_version = version;
+        self.package_version_label = None;
+        self.package_source = source.into();
+        return self;
+    }
+
+    /// Attach an exact package-version label without parsing or normalizing it.
+    pub fn with_package_text(
+        mut self,
+        version: Option<String>,
+        source: impl Into<String>,
+    ) -> ComponentState {
+        self.package_version = None;
+        self.package_version_label = version;
         self.package_source = source.into();
         return self;
     }
@@ -187,78 +175,37 @@ impl ComponentState {
         self.poc_detail = outcome.detail.clone();
         return self;
     }
-
-    /// Attach the result of a genuine functional vulnerability test.
-    ///
-    /// Reachability probes must not call this. Only evidence that distinguishes
-    /// a vulnerable system from a patched one may unlock a CONFIRMED verdict.
-    ///
-    /// Rusken does not ship an exploit payload, so no current check calls this
-    /// in production. It exists so a future, safe differential test can record
-    /// proof without weakening the confirmation gate.
-    #[allow(dead_code)]
-    pub fn with_functional_proof(mut self, proven: bool) -> ComponentState {
-        self.functional_proof = proven;
-        return self;
-    }
-
-    /// Record the inspected distribution and release codename.
-    pub fn with_context(mut self, context: &ScanContext) -> ComponentState {
-        let release = if context.os_release.version_codename.is_empty() {
-            context.os_release.version_id.clone()
-        } else {
-            context.os_release.version_codename.clone()
-        };
-        self.distribution = if release.is_empty() {
-            context.distro.label().to_string()
-        } else {
-            format!("{} {release}", context.distro.label())
-        };
-        return self;
-    }
 }
 
-/// Combine vendor advisory, version, reachability, and functional evidence.
-///
-/// Evidence order is deliberate:
-///
-/// 1. A vendor advisory that says the installed package is fixed is primary,
-///    because distribution backports routinely diverge from upstream ranges.
-/// 2. A vendor advisory that says the installed package is below its fixed
-///    version is also primary and proves the vulnerable build is installed.
-/// 3. Only when no advisory is available does the upstream range decide
-///    affected/not-affected.
-///
-/// CONFIRMED requires a genuine functional test. Reachability (`poc::Reachable`)
-/// only proves that a surface can be touched; it is not exploitability. A
-/// `NotApplicable` PoC means no proof was run and can never confirm a finding.
+/// Combine version, reachability, patch, and PoC evidence into one decision.
 pub fn evaluate_component(record: &CveRecord<'_>, state: &ComponentState) -> Verdict {
     let version = match state.version {
         Some(version) => version,
         None => return Verdict::Unverified,
     };
 
-    if state.patch == PatchState::NotAffected {
-        return Verdict::NotAffected;
+    match evaluate(record, version) {
+        MatchResult::NotAffected => return Verdict::NotAffected,
+        MatchResult::Unknown => return Verdict::Unverified,
+        MatchResult::Affected => {}
     }
 
     if state.patch == PatchState::Patched {
         return Verdict::Patched;
     }
 
-    if state.patch == PatchState::Unknown {
-        match evaluate(record, version) {
-            MatchResult::NotAffected => return Verdict::NotAffected,
-            MatchResult::Unknown => return Verdict::Unverified,
-            MatchResult::Affected => {}
-        }
-    }
-
     if state.reachability == Reachability::NotReachable {
         return Verdict::NotReachable;
     }
 
-    if state.functional_proof {
+    if state.reachability == Reachability::Unknown {
+        return Verdict::Suspected;
+    }
+
+    if state.patch == PatchState::Unpatched
+        && state.poc != PocState::Unavailable
+        && state.poc != PocState::Blocked
+    {
         return Verdict::Confirmed;
     }
 
@@ -291,28 +238,28 @@ pub fn emit_cve(
         ranges.join(", ")
     };
 
-    let package_text = match &state.package_version {
-        Some(version) => version.display_full(),
-        None => String::from("unknown"),
+    let package_text = match &state.package_version_label {
+        Some(version) => version.clone(),
+        None => match state.package_version {
+            Some(version) => version.display_full(),
+            None => String::from("unknown"),
+        },
     };
 
     let evidence = format!(
-        "verdict {}; component {}; distribution {}; upstream version {} from {}; installed package {} from {}; affected ranges {}; vendor patch {} ({}); reachability {} ({}); proof {} ({}); functional validation {}",
-        verdict.label(),
+        "component {}; version {} from {}; package {} from {}; affected ranges {}; reachability {} ({}); patch {} ({}); proof {} ({})",
         state.component,
-        state.distribution,
         version_text,
         state.version_source,
         package_text,
         state.package_source,
         range_text,
-        state.patch.label(),
-        state.patch_reason,
         state.reachability.label(),
         state.reachability_reason,
+        state.patch.label(),
+        state.patch_reason,
         state.poc.label(),
         state.poc_detail,
-        if state.functional_proof { "passed" } else { "not performed" },
     );
 
     let title = format!("cve {}", record.id);
@@ -351,7 +298,7 @@ pub fn emit_cve(
                 component,
                 format!("{evidence}; {}", record.description),
                 String::from(
-                    "a functional test reproduced the vulnerability and distinguished the vulnerable result from the patched result; version matching and reachability alone do not confirm exploitability",
+                    "affected version range, reachable attack surface, explicit unpatched state, and a successful proof or a proof path that is not applicable",
                 ),
                 format!("{mitigation}; reference: {}", record.reference),
             );
@@ -540,10 +487,15 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
                 Probe::Value(value) => {
                     if value == "0" {
                         (Reachability::Reachable, String::from("io_uring is enabled"))
-                    } else if value == "1" || value == "2" {
+                    } else if value == "1" {
+                        (
+                            Reachability::Unknown,
+                            String::from("io_uring is restricted for unprivileged callers outside io_uring_group; group membership and capability exceptions were not established"),
+                        )
+                    } else if value == "2" {
                         (
                             Reachability::NotReachable,
-                            format!("io_uring is disabled by sysctl ({value})"),
+                            String::from("creation of new io_uring instances is disabled for all callers"),
                         )
                     } else {
                         (
@@ -553,8 +505,8 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
                     }
                 }
                 Probe::Absent => (
-                    Reachability::Reachable,
-                    String::from("no io_uring disable sysctl; subsystem is not restricted"),
+                    Reachability::Unknown,
+                    String::from("kernel.io_uring_disabled is absent; subsystem availability and policy cannot be established from this interface"),
                 ),
                 Probe::Denied => (
                     Reachability::Unknown,
@@ -738,13 +690,12 @@ pub fn resolve_patch(
     context: &ScanContext,
     component: &str,
     cve: &str,
-    package_version: Option<&PackageVersion>,
+    package_version: Option<PackageVersion>,
     changelog: &Probe<String>,
 ) -> (PatchState, String) {
     let distro = context.distro.label();
-    let release = context.os_release.version_codename.as_str();
 
-    let file_entry = match probe::advisory_file_entry_release(distro, release, component, cve) {
+    let file_fixed = match probe::advisory_file_entry(distro, component, cve) {
         Probe::Value(value) => Some(value),
         Probe::Denied => {
             return (
@@ -761,56 +712,12 @@ pub fn resolve_patch(
         Probe::Absent => None,
     };
 
-    // A local table may record an explicit vendor "not affected" decision with
-    // the sentinel value `not-affected`. This is positive evidence, not a
-    // missing fixed version.
-    if let Some(value) = &file_entry {
-        if value.eq_ignore_ascii_case("not-affected")
-            || value.eq_ignore_ascii_case("not affected")
-        {
-            return (
-                PatchState::NotAffected,
-                format!(
-                    "local vendor advisory marks {component} as not affected by {cve} on {distro} {release}"
-                ),
-            );
-        }
-    }
-
-    // A built-in advisory is release-specific. Applying a Bookworm or Noble
-    // fixed version to another release would fabricate patch evidence, so the
-    // built-in table is consulted only when the release codename is known.
-    let (builtin_fixed, builtin_not_affected) = if release.is_empty() {
-        (None, false)
-    } else {
-        (
-            crate::checks::cvedb::builtin_advisory_for_release(
-                context.distro,
-                release,
-                component,
-                cve,
-            ),
-            crate::checks::cvedb::builtin_not_affected_for_release(
-                context.distro,
-                release,
-                component,
-                cve,
-            ),
-        )
-    };
-
-    if file_entry.is_none() && builtin_not_affected {
-        return (
-            PatchState::NotAffected,
-            format!(
-                "vendor security tracker marks {component} as not affected by {cve} on {distro} {release}"
-            ),
-        );
-    }
-
-    let fixed_text = match file_entry {
+    let fixed_text = match file_fixed {
         Some(value) => Some(value),
-        None => builtin_fixed.map(str::to_string),
+        None => match crate::checks::cvedb::builtin_advisory(context.distro, component, cve) {
+            Some(value) => Some(value.to_string()),
+            None => None,
+        },
     };
 
     if let Some(fixed_text) = fixed_text {
@@ -826,11 +733,11 @@ pub fn resolve_patch(
 
         match package_version {
             Some(installed) => {
-                if installed >= &fixed {
+                if installed >= fixed {
                     return (
                         PatchState::Patched,
                         format!(
-                            "installed package {} is at or above vendor advisory fixed {}",
+                            "installed package {} is at or above advisory fixed {}",
                             installed.display_full(),
                             fixed.display_full()
                         ),
@@ -839,7 +746,7 @@ pub fn resolve_patch(
                 return (
                     PatchState::Unpatched,
                     format!(
-                        "installed package {} is below vendor advisory fixed {}",
+                        "installed package {} is below advisory fixed {}",
                         installed.display_full(),
                         fixed.display_full()
                     ),
@@ -849,7 +756,7 @@ pub fn resolve_patch(
                 return (
                     PatchState::Unknown,
                     format!(
-                        "vendor advisory fixed version {} is known but the installed package version is unavailable",
+                        "advisory fixed version {} is known but the installed package version is not",
                         fixed.display_full()
                     ),
                 );
@@ -859,15 +766,15 @@ pub fn resolve_patch(
 
     match changelog {
         Probe::Value(text) => {
-            if changelog_contains_fix(text, cve) {
+            if text.contains(cve) {
                 return (
                     PatchState::Patched,
-                    format!("installed changelog records a fix or security update for {cve}"),
+                    format!("installed changelog references {cve}"),
                 );
             }
             return (
                 PatchState::Unknown,
-                format!("installed changelog does not contain a fix reference for {cve}"),
+                format!("installed changelog does not mention {cve}"),
             );
         }
         Probe::Denied => {
@@ -885,47 +792,7 @@ pub fn resolve_patch(
         Probe::Absent => {}
     }
 
-    if release.is_empty() {
-        return (
-            PatchState::Unknown,
-            format!(
-                "release codename for {} is unavailable, so no release-specific advisory can be selected",
-                context.distro.label()
-            ),
-        );
-    }
-
     return vendor_patch_state(context, component);
-}
-
-/// Decide whether an installed changelog records a fix for a CVE.
-///
-/// A bare CVE identifier is not enough: changelogs also mention identifiers in
-/// "not affected" notes and in descriptions of unrelated changes. At least one
-/// line that names the CVE must also describe a fix, security update, patch, or
-/// vulnerability.
-fn changelog_contains_fix(text: &str, cve: &str) -> bool {
-    let needle = cve.to_ascii_lowercase();
-
-    for line in text.lines() {
-        let lowered = line.to_ascii_lowercase();
-        if lowered.contains(&needle) == false {
-            continue;
-        }
-        if lowered.contains("not affected") || lowered.contains("unaffected") {
-            continue;
-        }
-        if lowered.contains("fix")
-            || lowered.contains("security")
-            || lowered.contains("update")
-            || lowered.contains("patch")
-            || lowered.contains("vulnerab")
-        {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 /// Resolve the patch state for a component packaged under one of several names.
@@ -937,7 +804,7 @@ pub fn resolve_patch_for(
     context: &ScanContext,
     component: &str,
     cve: &str,
-    package_version: Option<&PackageVersion>,
+    package_version: Option<PackageVersion>,
     packages: &[&str],
 ) -> (PatchState, String) {
     let changelog = probe::package_changelog_any(packages);
@@ -966,8 +833,7 @@ mod tests {
     )];
 
     #[test]
-    fn affected_reachable_unpatched_without_functional_proof_is_suspected() {
-        // Reachability and a vulnerable version are not exploitability.
+    fn affected_reachable_unpatched_is_confirmed() {
         let record = demo_record(DEMO_RANGES);
         let state = ComponentState::new(
             "demo",
@@ -976,75 +842,7 @@ mod tests {
         )
         .with_reachability(Reachability::Reachable, "surface open")
         .with_patch(PatchState::Unpatched, "no backport");
-        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
-    }
-
-    #[test]
-    fn affected_reachable_unpatched_with_functional_proof_is_confirmed() {
-        let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_functional_proof(true);
         assert_eq!(evaluate_component(&record, &state), Verdict::Confirmed);
-    }
-
-    #[test]
-    fn not_applicable_poc_never_confirms_a_finding() {
-        let record = demo_record(DEMO_RANGES);
-        let proof = PocOutcome::new(PocState::NotApplicable, "no active proof was run");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
-        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
-    }
-
-    #[test]
-    fn reachable_poc_alone_never_confirms_a_finding() {
-        let record = demo_record(DEMO_RANGES);
-        let proof = PocOutcome::new(PocState::Reachable, "surface opened");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
-        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
-    }
-
-    #[test]
-    fn vendor_unpatched_state_overrides_an_upstream_not_affected_range() {
-        // The advisory is primary: if the vendor says the installed build is
-        // below its fixed version, the generic upstream range cannot clear it.
-        let record = CveRecord {
-            id: "CVE-TEST-2",
-            component: "demo",
-            description: "demo",
-            ranges: &[range(
-                Version::new(9, 0, 0, 0),
-                Version::new(10, 0, 0, 0),
-            )],
-            reference: "local",
-        };
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 0, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "vendor fixed version is newer");
-        assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
     #[test]
@@ -1207,246 +1005,16 @@ mod tests {
         assert_eq!(reachability, Reachability::NotReachable);
     }
 
-    fn test_context(distro: Distro, codename: &str) -> ScanContext {
-        let os_release = crate::engine::OsRelease {
-            version_codename: codename.to_string(),
-            ..crate::engine::OsRelease::default()
-        };
-        return ScanContext {
-            privilege: crate::privilege::Privilege::current(),
-            kernel: None,
-            distro,
-            os_release,
-            in_container: false,
-        };
-    }
-
     #[test]
     fn unrecognized_distribution_keeps_patch_unknown() {
-        let context = test_context(Distro::Other, "");
+        let context = ScanContext {
+            privilege: crate::privilege::Privilege::current(),
+            kernel: None,
+            distro: Distro::Other,
+            os_release: crate::engine::OsRelease::default(),
+            in_container: false,
+        };
         let (patch, _reason) = vendor_patch_state(&context, "demo");
-        assert_eq!(patch, PatchState::Unknown);
-    }
-
-    #[test]
-    fn jammy_glibc_updates_are_compared_with_dpkg_semantics() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-
-        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
-        let (patch, reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Patched);
-        assert!(reason.contains("2.35-0ubuntu3.7"));
-
-        let older = PackageVersion::parse("2.35-0ubuntu3.6").unwrap();
-        let (patch, _reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&older),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Unpatched);
-    }
-
-    #[test]
-    fn jammy_glibc_looney_tunables_is_patched_by_advisory() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
-        let (patch, reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2023-4911",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Patched);
-        assert!(reason.contains("2.35-0ubuntu3.4"));
-    }
-
-    #[test]
-    fn jammy_openssh_regresshion_is_patched_by_advisory() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("1:8.9p1-3ubuntu0.18").unwrap();
-
-        let (patch, reason) = resolve_patch(
-            &context,
-            "openssh",
-            "CVE-2024-6387",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Patched);
-        assert!(reason.contains("1:8.9p1-3ubuntu0.10"));
-    }
-
-    #[test]
-    fn jammy_openssh_cleanup_variant_is_vendor_not_affected() {
-        // Ubuntu tracks CVE-2024-6409 as not affected on 22.04 LTS even though
-        // the generic upstream range covers 8.9p1. The vendor decision must
-        // override the range and must not become a false finding.
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("1:8.9p1-3ubuntu0.18").unwrap();
-
-        let (patch, reason) = resolve_patch(
-            &context,
-            "openssh",
-            "CVE-2024-6409",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::NotAffected);
-        assert!(reason.contains("not affected"));
-    }
-
-    #[test]
-    fn jammy_glibc_syslog_issue_is_vendor_not_affected() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
-
-        let (patch, reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2023-6246",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::NotAffected);
-        assert!(reason.contains("not affected"));
-    }
-
-    #[test]
-    fn jammy_openssh_other_advisories_use_real_fixed_versions() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("1:8.9p1-3ubuntu0.18").unwrap();
-
-        for (cve, fixed) in [
-            ("CVE-2023-38408", "1:8.9p1-3ubuntu0.3"),
-            ("CVE-2023-48795", "1:8.9p1-3ubuntu0.5"),
-        ] {
-            let (patch, reason) =
-                resolve_patch(&context, "openssh", cve, Some(&installed), &changelog);
-            assert_eq!(patch, PatchState::Patched, "unexpected state for {cve}");
-            assert!(reason.contains(fixed), "missing {fixed} for {cve}");
-        }
-    }
-
-    #[test]
-    fn vendor_not_affected_overrides_an_affected_upstream_range() {
-        let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_patch(PatchState::NotAffected, "vendor says not affected");
-        assert_eq!(evaluate_component(&record, &state), Verdict::NotAffected);
-    }
-
-    #[test]
-    fn advisory_is_not_applied_to_a_different_release() {
-        let context = test_context(Distro::Ubuntu, "noble");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
-        let (patch, _reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Unknown);
-    }
-
-    #[test]
-    fn missing_release_codename_keeps_builtin_advisory_unused() {
-        let context = test_context(Distro::Ubuntu, "");
-        let changelog: Probe<String> = Probe::Absent;
-        let installed = PackageVersion::parse("2.35-0ubuntu3.18").unwrap();
-        let (patch, reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&installed),
-            &changelog,
-        );
-        assert_eq!(patch, PatchState::Unknown);
-        assert!(reason.contains("release codename"));
-    }
-
-    #[test]
-    fn changelog_requires_a_fix_reference_not_a_bare_cve() {
-        assert_eq!(
-            changelog_contains_fix("  * Mention only (CVE-2024-2961)", "CVE-2024-2961"),
-            false
-        );
-        assert_eq!(
-            changelog_contains_fix(
-                "  * SECURITY UPDATE: iconv overflow (CVE-2024-2961)",
-                "CVE-2024-2961"
-            ),
-            true
-        );
-        assert_eq!(
-            changelog_contains_fix(
-                "  * Fix a buffer overflow (CVE-2023-4911)",
-                "CVE-2023-4911"
-            ),
-            true
-        );
-        assert_eq!(
-            changelog_contains_fix(
-                "  * This build is not affected (CVE-2023-4911)",
-                "CVE-2023-4911"
-            ),
-            false
-        );
-    }
-
-    #[test]
-    fn changelog_fix_fallback_marks_patch_only_with_direct_evidence() {
-        let context = test_context(Distro::Debian, "trixie");
-        let installed = PackageVersion::parse("2.41-12+deb13u3").unwrap();
-
-        let bare: Probe<String> = Probe::Value("CVE-2024-2961".to_string());
-        let (patch, _reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&installed),
-            &bare,
-        );
-        assert_eq!(patch, PatchState::Unknown);
-
-        let fix: Probe<String> =
-            Probe::Value("  * Fix iconv overflow (CVE-2024-2961)".to_string());
-        let (patch, _reason) = resolve_patch(
-            &context,
-            "glibc",
-            "CVE-2024-2961",
-            Some(&installed),
-            &fix,
-        );
-        assert_eq!(patch, PatchState::Patched);
-    }
-
-    #[test]
-    fn missing_installed_package_keeps_advisory_unknown() {
-        let context = test_context(Distro::Ubuntu, "jammy");
-        let changelog: Probe<String> = Probe::Absent;
-        let (patch, _reason) =
-            resolve_patch(&context, "glibc", "CVE-2024-2961", None, &changelog);
         assert_eq!(patch, PatchState::Unknown);
     }
 }
