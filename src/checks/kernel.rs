@@ -1182,8 +1182,8 @@ fn consume_cpuinfo_record(record: &HashMap<String, String>, summary: &mut CpuInf
 
     if let Some(value) = vendor_id.as_deref() { push_unique(&mut summary.vendors, value); }
     if let Some(value) = model_name.as_deref() { push_unique(&mut summary.model_names, value); }
-    if let Some(value) = family { push_unique(&mut summary.families, &family.to_string()); }
-    if let Some(value) = model { push_unique(&mut summary.models, &model.to_string()); }
+    if let Some(value) = family { push_unique(&mut summary.families, &value.to_string()); }
+    if let Some(value) = model { push_unique(&mut summary.models, &value.to_string()); }
     if let Some(value) = stepping.as_deref() { push_unique(&mut summary.steppings, value); }
     if let Some(value) = microcode.as_deref() { push_unique(&mut summary.microcode_versions, value); }
     if let Some(value) = implementer.as_deref() { push_unique(&mut summary.implementers, value); }
@@ -1421,34 +1421,30 @@ fn intel_hybrid_info() -> IntelHybridInfo {
     // CPUID is a read-only processor identification instruction. This samples
     // the logical CPU on which Rusken executes; on hybrid/migrating systems it
     // cannot prove that every logical CPU exposes the same core type.
-    unsafe {
-        let max_leaf = core::arch::x86_64::__cpuid(0).eax;
-        if max_leaf < 7 { return IntelHybridInfo::default(); }
-        let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
-        let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
-        let core_type = if max_leaf >= 0x1a {
-            Some((core::arch::x86_64::__cpuid(0x1a).eax >> 24) as u8)
-        } else {
-            None
-        };
-        return IntelHybridInfo { hybrid_id, core_type };
-    }
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    if max_leaf < 7 { return IntelHybridInfo::default(); }
+    let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
+    let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
+    let core_type = if max_leaf >= 0x1a {
+        Some((core::arch::x86_64::__cpuid(0x1a).eax >> 24) as u8)
+    } else {
+        None
+    };
+    return IntelHybridInfo { hybrid_id, core_type };
 }
 
 #[cfg(target_arch = "x86")]
 fn intel_hybrid_info() -> IntelHybridInfo {
-    unsafe {
-        let max_leaf = core::arch::x86::__cpuid(0).eax;
-        if max_leaf < 7 { return IntelHybridInfo::default(); }
-        let leaf7 = core::arch::x86::__cpuid_count(7, 0);
-        let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
-        let core_type = if max_leaf >= 0x1a {
-            Some((core::arch::x86::__cpuid(0x1a).eax >> 24) as u8)
-        } else {
-            None
-        };
-        return IntelHybridInfo { hybrid_id, core_type };
-    }
+    let max_leaf = core::arch::x86::__cpuid(0).eax;
+    if max_leaf < 7 { return IntelHybridInfo::default(); }
+    let leaf7 = core::arch::x86::__cpuid_count(7, 0);
+    let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
+    let core_type = if max_leaf >= 0x1a {
+        Some((core::arch::x86::__cpuid(0x1a).eax >> 24) as u8)
+    } else {
+        None
+    };
+    return IntelHybridInfo { hybrid_id, core_type };
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -1701,7 +1697,7 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
             exact_matches += 1;
             let name = name_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown code name");
             let segment = segment_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown segment");
-            let mcu = mcu_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("not specified");
+            let mcu = row.get(mcu_index).map(String::as_str).unwrap_or("not specified");
             let mcu_comparison = if mcu.trim().is_empty() || mcu.eq_ignore_ascii_case("NA") {
                 String::from("Intel MCU reference not specified for this row")
             } else {
@@ -2940,6 +2936,8 @@ mod tests {
         let summary = parse_cpuinfo_summary(text);
         assert_eq!(summary.logical_cpus, 2);
         assert_eq!(summary.vendors, vec![String::from("GenuineIntel")]);
+        assert_eq!(summary.families, vec![String::from("6")]);
+        assert_eq!(summary.models, vec![String::from("158")]);
         assert_eq!(summary.microcode_versions, vec![String::from("0xea")]);
         assert_eq!(summary.x86_cpus_without_microcode, 1);
     }
