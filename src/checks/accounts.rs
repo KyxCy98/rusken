@@ -237,7 +237,7 @@ fn check_shadow_cves(context: &ScanContext, report: &mut Report) {
             context,
             "shadow-utils",
             record.id,
-            package_version.as_ref(),
+            package_version.clone(),
             &["shadow-utils", "passwd", "shadow"],
         );
 

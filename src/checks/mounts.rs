@@ -429,7 +429,7 @@ fn check_util_linux_cves(context: &ScanContext, report: &mut Report) {
             context,
             "util-linux",
             record.id,
-            package_version.as_ref(),
+            package_version.clone(),
             &changelog,
         );
 

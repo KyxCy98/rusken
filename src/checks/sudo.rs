@@ -543,7 +543,7 @@ fn check_cves_without_binary_version(
             context,
             "sudo",
             record.id,
-            native_package.as_ref(),
+            native_package.clone(),
             &changelog,
         );
         let state = ComponentState::new("sudo", None, source)
@@ -656,7 +656,7 @@ fn check_cves_for_version(
                 context,
                 "sudo",
                 record.id,
-                native_package.as_ref(),
+                native_package.clone(),
                 &changelog,
             )
         };

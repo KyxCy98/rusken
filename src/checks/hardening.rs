@@ -896,7 +896,7 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
             context,
             "polkit",
             record.id,
-            package_version.as_ref(),
+            package_version.clone(),
             &changelog,
         );
 
@@ -1074,7 +1074,7 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
             context,
             "glibc",
             record.id,
-            package_version.as_ref(),
+            package_version.clone(),
             &changelog,
         );
 
@@ -1251,7 +1251,7 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
             context,
             "openssh",
             record.id,
-            selected_package_version.as_ref(),
+            selected_package_version.as_ref().cloned(),
             &changelog,
         );
 
@@ -1341,7 +1341,7 @@ fn check_systemd_cves(context: &ScanContext, report: &mut Report) {
             context,
             "systemd",
             record.id,
-            package_version.as_ref(),
+            package_version.clone(),
             &changelog,
         );
 

@@ -5,8 +5,8 @@
 //! version number, so `KernelCve` supports branch-specific fixed ranges.
 //! Distribution package advisories remain authoritative for vendor builds.
 
-use crate::cve::{range, CveRecord, Version, VersionRange};
-use crate::engine::Distro;
+use crate::cve::{range, CveRecord, PackageVersion, Version, VersionRange};
+use crate::engine::{Distro, ScanContext};
 use crate::poc::PocOutcome;
 use crate::report::{Report, Severity};
 use crate::validation::{self, ComponentState, KernelGate, PatchState, Reachability, Verdict};
@@ -968,14 +968,84 @@ pub const ADVISORIES: &[Advisory] = &[
         cve: "CVE-2023-4911",
         fixed: "2.35-0ubuntu3.4",
     },
+    // Ubuntu security tracker for 22.04 LTS (jammy): glibc is fixed in
+    // 2.35-0ubuntu3.7. Do not use the later Debian revision, which does not
+    // describe the Ubuntu package stream.
     Advisory {
         distro: Distro::Ubuntu,
         release: "jammy",
         component: "glibc",
         cve: "CVE-2024-2961",
-        fixed: "2.35-0ubuntu3.8",
+        fixed: "2.35-0ubuntu3.7",
+    },
+    // Ubuntu USN-6859-1 fixed CVE-2024-6387 for 22.04 LTS.
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2024-6387",
+        fixed: "1:8.9p1-3ubuntu0.10",
+    },
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2023-38408",
+        fixed: "1:8.9p1-3ubuntu0.3",
+    },
+    // Ubuntu fixed Terrapin (CVE-2023-48795) in 1:8.9p1-3ubuntu0.5 for
+    // 22.04 LTS; .6 belongs to a different update stream.
+    Advisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2023-48795",
+        fixed: "1:8.9p1-3ubuntu0.5",
     },
 ];
+
+/// A vendor notice that a specific distribution release is not affected.
+///
+/// "Not affected" is positive vendor evidence and must not be confused with a
+/// missing advisory. For example, Ubuntu marks CVE-2024-6409 as not affected
+/// on 22.04 LTS because the affected OpenSSH cleanup code only existed in
+/// 8.7p1 and 8.8p1, yet the generic upstream range still covers 8.9p1.
+pub struct NotAffectedAdvisory {
+    pub distro: Distro,
+    pub release: &'static str,
+    pub component: &'static str,
+    pub cve: &'static str,
+}
+
+pub const NOT_AFFECTED_ADVISORIES: &[NotAffectedAdvisory] = &[
+    NotAffectedAdvisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "openssh",
+        cve: "CVE-2024-6409",
+    },
+    NotAffectedAdvisory {
+        distro: Distro::Ubuntu,
+        release: "jammy",
+        component: "glibc",
+        cve: "CVE-2023-6246",
+    },
+];
+
+/// True when the vendor explicitly marks this release as not affected.
+pub fn builtin_not_affected_for_release(
+    distro: Distro,
+    release: &str,
+    component: &str,
+    cve: &str,
+) -> bool {
+    return NOT_AFFECTED_ADVISORIES.iter().any(|advisory| {
+        advisory.distro == distro
+            && advisory.release.eq_ignore_ascii_case(release)
+            && advisory.component.eq_ignore_ascii_case(component)
+            && advisory.cve.eq_ignore_ascii_case(cve)
+    });
+}
 
 /// Release-aware lookup for a built-in advisory fixed version.
 pub fn builtin_advisory_for_release(
@@ -992,9 +1062,13 @@ pub fn builtin_advisory_for_release(
     }).map(|advisory| advisory.fixed)
 }
 
-/// Compatibility lookup for existing callers. Resolve the local distribution
-/// release from `/etc/os-release` so a release-specific fixed version is never
-/// applied to a different Debian/Ubuntu release.
+/// Compatibility lookup for callers that do not hold a `ScanContext`. Resolve
+/// the local distribution release from `/etc/os-release` so a release-specific
+/// fixed version is never applied to a different Debian/Ubuntu release.
+///
+/// The validation path uses `builtin_advisory_for_release` with the codename
+/// captured in `ScanContext` so tests and callers can inject a release.
+#[allow(dead_code)]
 pub fn builtin_advisory(distro: Distro, component: &str, cve: &str) -> Option<&'static str> {
     let text = fs::read_to_string("/etc/os-release").ok()?;
     let release = parse_os_release_codename(&text)?;
@@ -1053,29 +1127,37 @@ pub fn emit_kernel_cve(
     poc: &PocOutcome,
     mitigation: &'static str,
 ) -> Option<Verdict> {
-    return emit_kernel_cve_with_package(
+    let affected_range = cve.affected_range(version)?;
+    let record = CveRecord {
+        id: cve.id,
+        component: "linux-kernel",
+        description: cve.description,
+        ranges: std::slice::from_ref(&affected_range),
+        reference: cve.reference,
+    };
+
+    let state = ComponentState::new("linux-kernel", Some(version), version_source)
+        .with_reachability(reachability, reachability_reason)
+        .with_patch(patch, patch_reason)
+        .with_poc(poc);
+
+    return Some(validation::emit_cve(
         report,
         category,
-        cve,
-        version,
-        version_source,
-        reachability,
-        reachability_reason,
-        patch,
-        patch_reason,
-        None,
-        String::from("kernel package metadata was not supplied by this check"),
-        poc,
+        &record,
+        &state,
+        cve.severity,
         mitigation,
-    );
+    ));
 }
 
-/// Emit a kernel CVE with exact package-manager evidence.
+/// Build a kernel CVE result with the exact running package version attached.
 ///
-/// `package_version` is deliberately kept as raw text: Debian kernel ABI
-/// versions and RPM EVRs must be compared by their native package manager,
-/// not by the generic upstream `Version` parser.
+/// `uname -r` is retained only as the upstream candidate selector. The native
+/// package version is carried separately so reports expose the package evidence
+/// used for vendor backport decisions.
 pub fn emit_kernel_cve_with_package(
+    context: &ScanContext,
     report: &mut Report,
     category: &'static str,
     cve: &KernelCve,
@@ -1099,10 +1181,21 @@ pub fn emit_kernel_cve_with_package(
         reference: cve.reference,
     };
 
+    let parsed_package = match context.distro {
+        Distro::Ubuntu | Distro::Debian => package_version.as_deref().and_then(PackageVersion::parse),
+        // PackageVersion models dpkg ordering. RPM and pacman versions stay
+        // visible in package_source and are compared with their native tools.
+        Distro::Fedora | Distro::Arch | Distro::Other => None,
+    };
+    let package_source = match (context.distro, package_version.as_deref(), parsed_package.as_ref()) {
+        (Distro::Ubuntu | Distro::Debian, Some(raw), None) => format!("{package_source}; package version '{raw}' could not be normalized by the dpkg version parser"),
+        _ => package_source,
+    };
     let state = ComponentState::new("linux-kernel", Some(version), version_source)
+        .with_context(context)
+        .with_package(parsed_package, package_source)
         .with_reachability(reachability, reachability_reason)
         .with_patch(patch, patch_reason)
-        .with_package_text(package_version, package_source)
         .with_poc(poc);
 
     return Some(validation::emit_cve(

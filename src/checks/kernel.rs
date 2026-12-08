@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -97,17 +97,19 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     check_secure_boot(report);
     check_dkms(&identity.release, report);
     check_modules(report);
+    check_driver_bindings(report);
     check_initramfs(&identity.release, context.in_container, report);
     check_grub(&identity.release, report);
     check_dmesg(report);
     check_tainted(report);
     check_attack_surface(report);
     check_cpu_mitigations(report);
-    check_cpu_runtime_identity(report);
+    let cpu_identity = check_cpu_runtime_identity(report);
+    check_intel_affected_processors(&cpu_identity, report);
     check_kernel_mitigations(&config, &cmdline, report);
     check_backport(context, &identity.release, report);
     check_cves(context, &identity.release, &config, report);
-    check_selftests(report);
+    check_selftests(&config, report);
 }
 
 
@@ -399,6 +401,76 @@ fn check_modules(report: &mut Report) {
     );
 }
 
+
+/// Enumerate device-to-driver bindings exposed by sysfs. This only inventories
+/// bindings; it does not claim that a driver is vulnerable or audit its code.
+fn check_driver_bindings(report: &mut Report) {
+    let root = Path::new("/sys/bus");
+    let buses = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            report.inaccessible(
+                "kernel",
+                "driver_bindings",
+                format!("cannot enumerate /sys/bus: {error}"),
+            );
+            return;
+        }
+    };
+
+    let mut bus_count = 0usize;
+    let mut device_count = 0usize;
+    let mut bound_count = 0usize;
+    let mut unreadable_count = 0usize;
+    let mut drivers: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+
+    for bus in buses.flatten() {
+        if bus_count >= 128 || device_count >= 8192 {
+            truncated = true;
+            break;
+        }
+        bus_count += 1;
+        let devices_path = bus.path().join("devices");
+        let devices = match fs::read_dir(&devices_path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unreadable_count += 1;
+                continue;
+            }
+        };
+
+        for device in devices.flatten() {
+            if device_count >= 8192 {
+                truncated = true;
+                break;
+            }
+            device_count += 1;
+            let driver_link = device.path().join("driver");
+            match fs::read_link(&driver_link) {
+                Ok(target) => {
+                    bound_count += 1;
+                    if let Some(name) = target.file_name().and_then(|value| value.to_str()) {
+                        drivers.insert(name.to_string());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => unreadable_count += 1,
+            }
+        }
+    }
+
+    let details = format!(
+        "buses={bus_count}; devices_seen={device_count}; devices_with_driver_binding={bound_count}; unique_bound_drivers={}; unreadable_entries={unreadable_count}; truncated={truncated}; sysfs binding inventory only, not driver vulnerability analysis",
+        if drivers.is_empty() { String::from("none observed") } else { drivers.into_iter().collect::<Vec<_>>().join(", ") }
+    );
+    if device_count == 0 && unreadable_count > 0 {
+        report.unverified(Severity::Low, "kernel", "driver_bindings", details);
+    } else {
+        report.info("kernel", "driver_bindings", details);
+    }
+}
 
 fn check_initramfs(release: &str, in_container: bool, report: &mut Report) {
     if in_container {
@@ -908,11 +980,15 @@ fn classify_cpu_mitigation_status(value: &str) -> CpuMitigationStatus {
         return CpuMitigationStatus::NotAffected;
     }
 
-    // Explicit vulnerability evidence must take precedence over an unknown
-    // qualifier elsewhere in the same status line. Do not match the generic
-    // phrase "no mitigations": Linux also uses it with an Unknown status.
-    if lower.contains("vulnerable")
-        || lower.contains("no microcode")
+    // A status may include a residual clause such as "SMT not vulnerable".
+    // Treat only a positive occurrence of the word as vulnerability evidence;
+    // a raw substring match would misclassify "not vulnerable" as vulnerable.
+    let has_positive_vulnerable_marker = lower.match_indices("vulnerable").any(|(index, _)| {
+        !lower[..index].trim_end().ends_with("not")
+    });
+    if lower.starts_with("vulnerable")
+        || has_positive_vulnerable_marker
+        || lower.starts_with("no microcode")
         || lower.starts_with("mitigation: none")
         || lower.contains("not mitigated")
     {
@@ -1038,6 +1114,20 @@ fn check_cpu_mitigations(report: &mut Report) {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CpuInfoRecord {
+    vendor_id: Option<String>,
+    model_name: Option<String>,
+    family: Option<u32>,
+    model: Option<u32>,
+    stepping: Option<String>,
+    microcode: Option<String>,
+    implementer: Option<String>,
+    part: Option<String>,
+    variant: Option<String>,
+    revision: Option<String>,
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 struct CpuInfoSummary {
     logical_cpus: usize,
@@ -1045,8 +1135,14 @@ struct CpuInfoSummary {
     model_names: Vec<String>,
     families: Vec<String>,
     models: Vec<String>,
+    steppings: Vec<String>,
     microcode_versions: Vec<String>,
+    implementers: Vec<String>,
+    parts: Vec<String>,
+    variants: Vec<String>,
+    revisions: Vec<String>,
     x86_cpus_without_microcode: usize,
+    records: Vec<CpuInfoRecord>,
 }
 
 fn push_unique(values: &mut Vec<String>, value: &str) {
@@ -1059,6 +1155,10 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
     }
 }
 
+fn cpuinfo_decimal(record: &HashMap<String, String>, key: &str) -> Option<u32> {
+    record.get(key)?.trim().parse::<u32>().ok()
+}
+
 fn consume_cpuinfo_record(record: &HashMap<String, String>, summary: &mut CpuInfoSummary) {
     let is_cpu_record = record.contains_key("processor")
         || record.contains_key("model name")
@@ -1069,30 +1169,45 @@ fn consume_cpuinfo_record(record: &HashMap<String, String>, summary: &mut CpuInf
     }
 
     summary.logical_cpus += 1;
+    let vendor_id = record.get("vendor_id").cloned();
+    let model_name = record.get("model name").cloned();
+    let family = cpuinfo_decimal(record, "cpu family");
+    let model = cpuinfo_decimal(record, "model");
+    let stepping = record.get("stepping").cloned();
+    let microcode = record.get("microcode").cloned();
+    let implementer = record.get("CPU implementer").cloned();
+    let part = record.get("CPU part").cloned();
+    let variant = record.get("CPU variant").cloned();
+    let revision = record.get("CPU revision").cloned();
 
-    if let Some(value) = record.get("vendor_id") {
-        push_unique(&mut summary.vendors, value);
-    }
-    if let Some(value) = record.get("model name") {
-        push_unique(&mut summary.model_names, value);
-    }
-    if let Some(value) = record.get("cpu family") {
-        push_unique(&mut summary.families, value);
-    }
-    if let Some(value) = record.get("model") {
-        push_unique(&mut summary.models, value);
+    if let Some(value) = vendor_id.as_deref() { push_unique(&mut summary.vendors, value); }
+    if let Some(value) = model_name.as_deref() { push_unique(&mut summary.model_names, value); }
+    if let Some(value) = family { push_unique(&mut summary.families, &family.to_string()); }
+    if let Some(value) = model { push_unique(&mut summary.models, &model.to_string()); }
+    if let Some(value) = stepping.as_deref() { push_unique(&mut summary.steppings, value); }
+    if let Some(value) = microcode.as_deref() { push_unique(&mut summary.microcode_versions, value); }
+    if let Some(value) = implementer.as_deref() { push_unique(&mut summary.implementers, value); }
+    if let Some(value) = part.as_deref() { push_unique(&mut summary.parts, value); }
+    if let Some(value) = variant.as_deref() { push_unique(&mut summary.variants, value); }
+    if let Some(value) = revision.as_deref() { push_unique(&mut summary.revisions, value); }
+
+    let is_x86 = vendor_id.is_some() || family.is_some();
+    if is_x86 && microcode.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        summary.x86_cpus_without_microcode += 1;
     }
 
-    let is_x86 = record.contains_key("vendor_id") || record.contains_key("cpu family");
-    match record.get("microcode") {
-        Some(value) if value.trim().is_empty() == false => {
-            push_unique(&mut summary.microcode_versions, value);
-        }
-        _ if is_x86 => {
-            summary.x86_cpus_without_microcode += 1;
-        }
-        _ => {}
-    }
+    summary.records.push(CpuInfoRecord {
+        vendor_id,
+        model_name,
+        family,
+        model,
+        stepping,
+        microcode,
+        implementer,
+        part,
+        variant,
+        revision,
+    });
 }
 
 fn parse_cpuinfo_summary(text: &str) -> CpuInfoSummary {
@@ -1108,16 +1223,14 @@ fn parse_cpuinfo_summary(text: &str) -> CpuInfoSummary {
             }
             continue;
         }
-
         if let Some((key, value)) = trimmed.split_once(':') {
             record.insert(key.trim().to_string(), value.trim().to_string());
         }
     }
-
     return summary;
 }
 
-fn check_cpu_runtime_identity(report: &mut Report) {
+fn check_cpu_runtime_identity(report: &mut Report) -> CpuInfoSummary {
     let text = match fs::read_to_string("/proc/cpuinfo") {
         Ok(text) => text,
         Err(error) => {
@@ -1126,7 +1239,7 @@ fn check_cpu_runtime_identity(report: &mut Report) {
                 "cpu_identity",
                 format!("cannot read /proc/cpuinfo: {error}"),
             );
-            return;
+            return CpuInfoSummary::default();
         }
     };
 
@@ -1143,12 +1256,17 @@ fn check_cpu_runtime_identity(report: &mut Report) {
             "kernel",
             "cpu_identity",
             format!(
-                "logical_cpus={}; vendor={}; model_name={}; family={}; model={}",
+                "logical_cpus={}; vendor={}; model_name={}; family={}; model={}; stepping={}; ARM_implementer={}; ARM_part={}; ARM_variant={}; ARM_revision={}",
                 summary.logical_cpus,
                 if summary.vendors.is_empty() { "unknown".to_string() } else { summary.vendors.join(", ") },
                 if summary.model_names.is_empty() { "unknown".to_string() } else { summary.model_names.join(" | ") },
                 if summary.families.is_empty() { "unknown".to_string() } else { summary.families.join(", ") },
                 if summary.models.is_empty() { "unknown".to_string() } else { summary.models.join(", ") },
+                if summary.steppings.is_empty() { "unknown".to_string() } else { summary.steppings.join(", ") },
+                if summary.implementers.is_empty() { "n/a".to_string() } else { summary.implementers.join(", ") },
+                if summary.parts.is_empty() { "n/a".to_string() } else { summary.parts.join(", ") },
+                if summary.variants.is_empty() { "n/a".to_string() } else { summary.variants.join(", ") },
+                if summary.revisions.is_empty() { "n/a".to_string() } else { summary.revisions.join(", ") },
             ),
         );
     }
@@ -1175,10 +1293,7 @@ fn check_cpu_runtime_identity(report: &mut Report) {
         report.info(
             "kernel",
             "cpu_microcode",
-            format!(
-                "microcode revision(s) exposed by the running kernel: {}",
-                summary.microcode_versions.join(", ")
-            ),
+            format!("microcode revision(s) exposed by the running kernel: {}", summary.microcode_versions.join(", ")),
         );
     }
 
@@ -1188,16 +1303,471 @@ fn check_cpu_runtime_identity(report: &mut Report) {
             "0" => report.info("kernel", "smt", "SMT is inactive according to the kernel sysfs interface"),
             other => report.unverified(Severity::Low, "kernel", "smt", format!("unrecognized SMT active state: {other}")),
         },
-        Err(_) => report.info(
-            "kernel",
-            "smt",
-            "SMT active-state sysfs interface is unavailable; state is not inferred",
-        ),
+        Err(_) => report.info("kernel", "smt", "SMT active-state sysfs interface is unavailable; state is not inferred"),
     }
 
     match fs::read_to_string("/sys/devices/system/cpu/smt/control") {
         Ok(value) => report.info("kernel", "smt_control", format!("kernel SMT control policy: {}", value.trim())),
         Err(_) => report.info("kernel", "smt_control", "SMT control policy is not exposed by this kernel"),
+    }
+
+    return summary;
+}
+
+const INTEL_AFFECTED_PROCESSOR_PATHS: &[&str] = &[
+    "/etc/rusken/Intel_affected_processor_list.csv",
+    "/usr/share/rusken/Intel_affected_processor_list.csv",
+    "/usr/local/share/rusken/Intel_affected_processor_list.csv",
+    "data/Intel_affected_processor_list.csv",
+    "Intel_affected_processor_list.csv",
+];
+
+/// RFC 4180-style CSV parser supporting escaped quotes and embedded newlines.
+fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut fields: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(character) = chars.next() {
+        if quoted {
+            if character == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(character);
+            }
+            continue;
+        }
+
+        match character {
+            '"' if field.is_empty() => quoted = true,
+            ',' => fields.push(std::mem::take(&mut field)),
+            '\n' => {
+                fields.push(std::mem::take(&mut field));
+                if fields.iter().any(|value| value.is_empty() == false) {
+                    records.push(std::mem::take(&mut fields));
+                } else {
+                    fields.clear();
+                }
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            _ => field.push(character),
+        }
+    }
+
+    if field.is_empty() == false || fields.is_empty() == false {
+        fields.push(field);
+        records.push(fields);
+    }
+    return records;
+}
+
+fn parse_decimal_or_hex(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    return trimmed.parse::<u32>().ok();
+}
+
+fn intel_family_model_key(family: u32, model: u32) -> Option<String> {
+    if family > 0xff || model > 0xff {
+        return None;
+    }
+    return Some(format!("{family:02X}_{model:02X}H"));
+}
+
+fn intel_stepping_key(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { return None; }
+    if let Ok(decimal) = trimmed.parse::<u32>() {
+        return Some(format!("{decimal:X}"));
+    }
+    return Some(trimmed.trim_start_matches("0x").trim_start_matches("0X").to_ascii_uppercase());
+}
+
+fn intel_cpuid_signature(family: u32, model: u32, stepping: u32) -> Option<String> {
+    if family > 0xff || model > 0xff || stepping > 0xf {
+        return None;
+    }
+    let base_family = if family >= 0x10 { 0x0f } else { family };
+    let ext_family = if family > 0x0f { family - 0x0f } else { 0 };
+    let base_model = model & 0x0f;
+    let ext_model = (model >> 4) & 0x0f;
+    let mut signature = (base_family << 8) | (base_model << 4) | stepping;
+    if base_family == 0x06 || base_family == 0x0f {
+        signature |= ext_model << 16;
+    }
+    if base_family == 0x0f {
+        signature |= ext_family << 20;
+    }
+    return Some(format!("{signature:X}"));
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IntelHybridInfo {
+    hybrid_id: Option<u8>,
+    core_type: Option<u8>,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn intel_hybrid_info() -> IntelHybridInfo {
+    // CPUID is a read-only processor identification instruction. This samples
+    // the logical CPU on which Rusken executes; on hybrid/migrating systems it
+    // cannot prove that every logical CPU exposes the same core type.
+    unsafe {
+        let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+        if max_leaf < 7 { return IntelHybridInfo::default(); }
+        let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
+        let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
+        let core_type = if max_leaf >= 0x1a {
+            Some((core::arch::x86_64::__cpuid(0x1a).eax >> 24) as u8)
+        } else {
+            None
+        };
+        return IntelHybridInfo { hybrid_id, core_type };
+    }
+}
+
+#[cfg(target_arch = "x86")]
+fn intel_hybrid_info() -> IntelHybridInfo {
+    unsafe {
+        let max_leaf = core::arch::x86::__cpuid(0).eax;
+        if max_leaf < 7 { return IntelHybridInfo::default(); }
+        let leaf7 = core::arch::x86::__cpuid_count(7, 0);
+        let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
+        let core_type = if max_leaf >= 0x1a {
+            Some((core::arch::x86::__cpuid(0x1a).eax >> 24) as u8)
+        } else {
+            None
+        };
+        return IntelHybridInfo { hybrid_id, core_type };
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn intel_hybrid_info() -> IntelHybridInfo { return IntelHybridInfo::default(); }
+
+#[derive(Clone, Debug)]
+struct IntelCpuIdentity {
+    family_model: String,
+    stepping: String,
+    cpuid: String,
+    microcode: Option<String>,
+}
+
+fn intel_identities(summary: &CpuInfoSummary) -> Vec<IntelCpuIdentity> {
+    let mut identities: Vec<IntelCpuIdentity> = Vec::new();
+    for record in &summary.records {
+        if record.vendor_id.as_deref() != Some("GenuineIntel") { continue; }
+        let (family, model, stepping) = match (record.family, record.model, record.stepping.as_deref()) {
+            (Some(family), Some(model), Some(stepping)) => (family, model, stepping),
+            _ => continue,
+        };
+        let family_model = match intel_family_model_key(family, model) { Some(value) => value, None => continue };
+        let stepping_key = match intel_stepping_key(stepping) { Some(value) => value, None => continue };
+        let stepping_numeric = match parse_decimal_or_hex(stepping) { Some(value) => value, None => continue };
+        let cpuid = match intel_cpuid_signature(family, model, stepping_numeric) { Some(value) => value, None => continue };
+        let microcode = record.microcode.as_deref().map(str::trim).filter(|value| value.is_empty() == false).map(str::to_string);
+        if identities.iter().any(|item| item.family_model == family_model
+            && item.stepping == stepping_key
+            && item.cpuid == cpuid
+            && item.microcode == microcode) == false
+        {
+            identities.push(IntelCpuIdentity { family_model, stepping: stepping_key, cpuid, microcode });
+        }
+    }
+    return identities;
+}
+
+fn csv_index(header: &[String], name: &str) -> Option<usize> {
+    header.iter().position(|value| value.trim().eq_ignore_ascii_case(name))
+}
+
+fn intel_stepping_matches(row: &str, stepping: &str) -> bool {
+    if row.trim().eq_ignore_ascii_case("All") {
+        return true;
+    }
+    // Intel publishes both individual values and comma-separated sets, e.g.
+    // "5, 6, 7, 8". A literal whole-cell comparison misses all but singletons.
+    for group in row.split(" - ") {
+        for candidate in group.split(',') {
+            if intel_stepping_key(candidate.trim()).as_deref() == Some(stepping) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn intel_cpuid_matches(row: &str, cpuid: &str) -> bool {
+    // Some Intel rows contain several CPUID signatures in one CSV cell.
+    for group in row.split(" - ") {
+        for candidate in group.split(',') {
+            let value = candidate
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|character: char| !character.is_ascii_hexdigit())
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if value.eq_ignore_ascii_case(cpuid) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Intel's MCU Update column uses hexadecimal revision identifiers. Linux
+/// exposes the currently loaded x86 revision in /proc/cpuinfo (normally 0x...).
+/// Numeric comparison is only a firmware currency check against Intel's table;
+/// it is not proof that every per-CVE mitigation is enabled.
+fn intel_microcode_revision(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return None;
+    }
+    return u64::from_str_radix(hex, 16).ok();
+}
+
+fn intel_microcode_meets_reference(current: Option<&str>, reference: &str) -> Option<bool> {
+    let current = intel_microcode_revision(current?)?;
+    let reference = intel_microcode_revision(reference)?;
+    return Some(current >= reference);
+}
+
+fn intel_cpuid_expression_value<'a>(requirement: &'a str, marker: &str) -> Option<&'a str> {
+    let position = requirement.find(marker)?;
+    let after_marker = &requirement[position + marker.len()..];
+    let equals = after_marker.find('=')?;
+    let value = after_marker[equals + 1..].trim_start();
+    let end = value.find("CPUID.").unwrap_or(value.len());
+    // Intel separates adjacent CPUID predicates with a hyphen (for example
+    // `...EDX[15]=0 - CPUID.0x1A...`). Exclude that delimiter from the first
+    // predicate's value before parsing it as a bit/hex value.
+    let value = value[..end].trim().trim_end_matches('-').trim();
+    if value.is_empty() { return None; }
+    return Some(value);
+}
+
+fn intel_hybrid_row_matches(requirement: &str, info: IntelHybridInfo) -> Option<bool> {
+    let requirement = requirement.trim();
+    if requirement.is_empty() || requirement.eq_ignore_ascii_case("NA") {
+        return Some(true);
+    }
+
+    let mut recognized = 0usize;
+    if let Some(expected) = intel_cpuid_expression_value(requirement, "CPUID.0x7.EDX[15]") {
+        recognized += 1;
+        let allowed = expected
+            .split(',')
+            .map(str::trim)
+            .map(parse_decimal_or_hex)
+            .collect::<Option<Vec<u32>>>()?;
+        if allowed.iter().any(|value| *value > 1) {
+            return None;
+        }
+        match info.hybrid_id {
+            Some(actual) if allowed.iter().any(|value| *value as u8 == actual) => {}
+            Some(_) => return Some(false),
+            None => return None,
+        }
+    }
+
+    if let Some(expected) = intel_cpuid_expression_value(requirement, "CPUID.0x1A.EAX[31:24]") {
+        recognized += 1;
+        let allowed = expected
+            .split(',')
+            .map(str::trim)
+            .map(|value| {
+                let hex = value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))
+                    .unwrap_or(value);
+                u8::from_str_radix(hex, 16).ok()
+            })
+            .collect::<Option<Vec<u8>>>()?;
+        match info.core_type {
+            Some(actual) if allowed.contains(&actual) => {}
+            Some(_) => return Some(false),
+            None => return None,
+        }
+    }
+
+    // Intel's current CSV uses adjacent CPUID conditions in some rows, with
+    // whitespace rather than a hyphen between expressions. Refuse a row if it
+    // contains an expression this implementation does not understand.
+    if recognized == 0 || requirement.matches("CPUID.").count() != recognized {
+        return None;
+    }
+    return Some(true);
+}
+
+fn read_intel_processor_dataset() -> Result<(String, String), String> {
+    let mut errors: Vec<String> = Vec::new();
+    for path in INTEL_AFFECTED_PROCESSOR_PATHS {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let normalized = text.trim_start_matches('\u{feff}').to_string();
+                if normalized.starts_with("CPUID Family_Model,") {
+                    return Ok((path.to_string(), normalized));
+                }
+                errors.push(format!("{path}: file header does not match Intel CSV"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => errors.push(format!("{path}: {error}")),
+        }
+    }
+    if errors.is_empty() {
+        return Err("Intel affected-processor CSV is not installed".to_string());
+    }
+    return Err(errors.join("; "));
+}
+
+fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report) {
+    if summary.vendors.iter().any(|vendor| vendor == "GenuineIntel") == false {
+        report.info("kernel", "intel_cpu_advisories", "Intel affected-processor matching skipped: /proc/cpuinfo does not identify a GenuineIntel CPU");
+        return;
+    }
+
+    let identities = intel_identities(summary);
+    if identities.is_empty() {
+        report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CPU detected, but Family/Model/Stepping fields were insufficient to derive an Intel CPUID signature");
+        return;
+    }
+
+    let (dataset_path, text) = match read_intel_processor_dataset() {
+        Ok(value) => value,
+        Err(error) => {
+            report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("cannot match Intel CPU guidance: {error}; install the official Intel CSV dataset and refresh it periodically"));
+            return;
+        }
+    };
+    let rows = parse_csv_records(&text);
+    if rows.len() < 2 {
+        report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("Intel dataset at {dataset_path} contains no data rows"));
+        return;
+    }
+
+    let header = &rows[0];
+    let family_index = match csv_index(header, "CPUID Family_Model") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID Family_Model column"); return; } };
+    let stepping_index = match csv_index(header, "Stepping") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the Stepping column"); return; } };
+    let hybrid_index = match csv_index(header, "CPUID Hybrid Identification") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID Hybrid Identification column"); return; } };
+    let name_index = csv_index(header, "Code Name(s) / Microarchitecture(s)");
+    let segment_index = csv_index(header, "Segment");
+    let cpuid_index = match csv_index(header, "CPUID") {
+        Some(value) => value,
+        None => {
+            report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID signature column");
+            return;
+        }
+    };
+    let mcu_index = match csv_index(header, "MCU Update") {
+        Some(value) => value,
+        None => {
+            report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the MCU Update column; refusing to reinterpret later columns as firmware guidance");
+            return;
+        }
+    };
+
+    let hybrid_info = intel_hybrid_info();
+    let mut exact_matches = 0usize;
+    let mut hybrid_unknowns = 0usize;
+    let mut output_count = 0usize;
+    let mut intel_not_affected_cells = 0usize;
+    let mut intel_other_guidance_cells = 0usize;
+    let mut microcode_reported: BTreeSet<String> = BTreeSet::new();
+
+    for identity in &identities {
+        for row in rows.iter().skip(1) {
+            if row.get(family_index).map(|value| value.trim().eq_ignore_ascii_case(&identity.family_model)).unwrap_or(false) == false { continue; }
+            if row.get(stepping_index).map(|value| intel_stepping_matches(value, &identity.stepping)).unwrap_or(false) == false { continue; }
+            if row.get(cpuid_index).map(|value| intel_cpuid_matches(value, &identity.cpuid)).unwrap_or(false) == false { continue; }
+
+            let hybrid = row.get(hybrid_index).map(|value| intel_hybrid_row_matches(value, hybrid_info)).unwrap_or(None);
+            if hybrid == Some(false) { continue; }
+            if hybrid.is_none() { hybrid_unknowns += 1; continue; }
+            exact_matches += 1;
+            let name = name_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown code name");
+            let segment = segment_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown segment");
+            let mcu = mcu_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("not specified");
+            let mcu_comparison = if mcu.trim().is_empty() || mcu.eq_ignore_ascii_case("NA") {
+                String::from("Intel MCU reference not specified for this row")
+            } else {
+                match intel_microcode_meets_reference(identity.microcode.as_deref(), mcu) {
+                    Some(true) => format!("current microcode {} meets/exceeds Intel MCU reference {mcu}", identity.microcode.as_deref().unwrap_or("unknown")),
+                    Some(false) => format!("current microcode {} is below Intel MCU reference {mcu}; review platform firmware/microcode updates", identity.microcode.as_deref().unwrap_or("unknown")),
+                    None => format!("Intel MCU reference={mcu}; current /proc/cpuinfo microcode is absent or not parseable"),
+                }
+            };
+
+            if !mcu.trim().is_empty() && !mcu.eq_ignore_ascii_case("NA") {
+                let microcode_key = format!("{}:{}:{}", identity.cpuid, identity.microcode.as_deref().unwrap_or("unknown"), mcu);
+                if microcode_reported.insert(microcode_key) {
+                    match intel_microcode_meets_reference(identity.microcode.as_deref(), mcu) {
+                        Some(false) => report.suspected(
+                            Severity::Medium,
+                            "kernel",
+                            "intel_microcode",
+                            format!("CPU {} reports microcode {} below Intel table MCU reference {mcu}; this indicates a processor firmware update gap, not proof that a particular CVE is exploitable", identity.cpuid, identity.microcode.as_deref().unwrap_or("unknown")),
+                        ),
+                        None => report.unverified(
+                            Severity::Low,
+                            "kernel",
+                            "intel_microcode",
+                            format!("Intel table MCU reference is {mcu}, but current microcode revision could not be compared"),
+                        ),
+                        Some(true) => {}
+                    }
+                }
+            }
+
+            let mut relevant: Vec<String> = Vec::new();
+            let advisory_start = mcu_index + 1;
+            for index in advisory_start..header.len().min(row.len()) {
+                let status = row[index].trim();
+                if status.is_empty() { continue; }
+                if status.eq_ignore_ascii_case("Not Affected") {
+                    intel_not_affected_cells += 1;
+                    continue;
+                }
+                intel_other_guidance_cells += 1;
+                let title = header.get(index).map(String::as_str).unwrap_or("Intel advisory");
+                let advisory_id = title.split(" - ").find(|part| part.trim().starts_with("CVE-")).unwrap_or(title);
+                relevant.push(format!("{}={}", advisory_id.trim(), status));
+            }
+            let detail = if relevant.is_empty() { String::from("all populated issue cells on this Intel row say Not Affected") } else { relevant.iter().take(16).cloned().collect::<Vec<_>>().join("; ") };
+            if output_count < 8 {
+                report.info("kernel", "intel_cpu_advisory_row", format!("CPUID {} Family_Model={} stepping={}; {} ({segment}); {mcu_comparison}; Intel per-issue guidance: {detail}; this table guidance does not replace live kernel mitigation status", identity.cpuid, identity.family_model, identity.stepping, name));
+                output_count += 1;
+            }
+        }
+    }
+
+    if exact_matches > 0 {
+        report.info("kernel", "intel_cpu_advisories", format!("matched {exact_matches} Intel table row(s) from {dataset_path}; processor identity was matched by Family_Model, stepping, CPUID signature and hybrid constraints where specified; across matched rows: {intel_other_guidance_cells} non-Not-Affected guidance cells and {intel_not_affected_cells} Not Affected cells; Not Affected is Intel product guidance, not a kernel runtime verdict"));
+        if exact_matches > 8 {
+            report.info("kernel", "intel_cpu_advisory_rows", format!("{} additional matching row(s) were omitted from the detail output", exact_matches - 8));
+        }
+    } else if hybrid_unknowns > 0 {
+        report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("{hybrid_unknowns} row(s) matched Family_Model/Stepping/CPUID but the hybrid-core CPUID constraint could not be proven on the executing logical CPU; no not-affected conclusion is made"));
+    } else {
+        report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("no row matched the Intel CSV for the sampled logical CPU Family_Model/Stepping/CPUID/hybrid identity; this is not evidence of being unaffected because Intel notes EOSL processors may be omitted and hybrid systems can expose different core identities; dataset={dataset_path}"));
+    }
+
+    if summary.logical_cpus > 1 && hybrid_info.hybrid_id == Some(1) {
+        report.info("kernel", "intel_cpu_hybrid_scope", "CPUID hybrid identity was sampled on the logical CPU executing Rusken; on hybrid systems this sample is not a per-logical-CPU inventory, so row matching must not be interpreted as coverage of every core type");
     }
 }
 
@@ -1212,8 +1782,59 @@ fn check_kernel_mitigations(
     check_modules_disabled(report);
     check_kallsyms(report);
     check_init_on_alloc(config, cmdline, report);
+    check_locking_diagnostics(config, report);
 }
 
+
+/// Read lockdep/lock-stat capabilities without writing sysctls or enabling
+/// instrumentation. Existing counters are diagnostic data, not a proof that
+/// all locking paths are correct.
+fn check_locking_diagnostics(config: &Option<HashMap<String, String>>, report: &mut Report) {
+    let symbols = [
+        "CONFIG_LOCKDEP",
+        "CONFIG_PROVE_LOCKING",
+        "CONFIG_DEBUG_LOCK_ALLOC",
+        "CONFIG_LOCK_STAT",
+    ];
+    let mut states: Vec<String> = Vec::new();
+    for symbol in symbols {
+        let state = match config_enabled(config, symbol) {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        states.push(format!("{symbol}={state}"));
+    }
+    if config.is_some() {
+        report.info("kernel", "locking_config", states.join("; "));
+    } else {
+        report.unverified(Severity::Low, "kernel", "locking_config", "kernel config unavailable; lockdep build options cannot be established");
+    }
+
+    // The kernel documentation describes /proc/sys/kernel/lock_stat as a
+    // control for enabling instrumentation. Read it only; never write it.
+    match fs::read_to_string("/proc/sys/kernel/lock_stat") {
+        Ok(value) => report.info("kernel", "lock_stat_control", format!("read-only lock_stat control state={}; Rusken did not change it", value.trim())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => report.info("kernel", "lock_stat_control", "/proc/sys/kernel/lock_stat is not exposed"),
+        Err(error) => report.unverified(Severity::Low, "kernel", "lock_stat_control", format!("could not read /proc/sys/kernel/lock_stat: {error}")),
+    }
+
+    for (key, path) in [
+        ("lockdep_stats", "/proc/lockdep_stats"),
+        ("lock_stats", "/proc/lock_stat"),
+    ] {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let sample = text.lines().take(3).map(str::trim).filter(|line| line.is_empty() == false).collect::<Vec<_>>().join(" | ");
+                report.info("kernel", key, format!("read-only diagnostic data available at {path}; sample={sample}; counters do not certify locking correctness"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                report.info("kernel", key, format!("{path} is not exposed; Rusken did not enable lock instrumentation"));
+            }
+            Err(error) => report.unverified(Severity::Low, "kernel", key, format!("{path} could not be read: {error}")),
+        }
+    }
+}
 
 fn check_lockdown(report: &mut Report) {
     let text = match fs::read_to_string("/sys/kernel/security/lockdown") {
@@ -1663,11 +2284,54 @@ fn native_package_version_at_least(
     }
 }
 
-fn changelog_mentions_cve(changelog: &probe::Probe<String>, cve_id: &str) -> bool {
-    match changelog {
-        probe::Probe::Value(text) => return text.contains(cve_id),
-        _ => return false,
+fn changelog_mentions_cve_for_installed_package(
+    distro: Distro,
+    changelog: &probe::Probe<String>,
+    installed_version: Option<&str>,
+    cve_id: &str,
+) -> bool {
+    if distro != Distro::Debian && distro != Distro::Ubuntu {
+        return false;
     }
+    let installed = match installed_version {
+        Some(value) if value.trim().is_empty() == false => value.trim(),
+        _ => return false,
+    };
+    let text = match changelog {
+        probe::Probe::Value(text) => text,
+        _ => return false,
+    };
+
+    let mut lines = text.lines();
+    let header = match lines.find(|line| line.trim().is_empty() == false) {
+        Some(value) => value,
+        None => return false,
+    };
+    let header_version = match header.split_once('(').and_then(|(_, rest)| rest.split_once(')')) {
+        Some((value, _)) => value.trim(),
+        None => return false,
+    };
+    if header_version != installed {
+        return false;
+    }
+
+    let mut saw_cve_fix = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.contains("; urgency=") {
+            break;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains(&cve_id.to_ascii_lowercase())
+            && ["fix", "patch", "security", "resolve", "address", "mitigat", "backport", "close"]
+                .iter()
+                .any(|keyword| lower.contains(keyword))
+        {
+            saw_cve_fix = true;
+            break;
+        }
+    }
+    return saw_cve_fix;
 }
 
 fn resolve_kernel_patch_state(
@@ -1677,17 +2341,46 @@ fn resolve_kernel_patch_state(
 ) -> (PatchState, String) {
     let fixed_version = match probe::advisory_file_entry_release(
         context.distro.label(),
-        &context.os_release.version_id,
+        if context.os_release.version_codename.is_empty() {
+            &context.os_release.version_id
+        } else {
+            &context.os_release.version_codename
+        },
         "linux-kernel",
         cve_id,
     ) {
+        probe::Probe::Value(value) if value.eq_ignore_ascii_case("not-affected") || value.eq_ignore_ascii_case("not affected") => {
+            return (
+                PatchState::NotAffected,
+                format!("local vendor advisory marks {cve_id} as not affected for this release"),
+            );
+        }
         probe::Probe::Value(value) => Some(value),
-        probe::Probe::Absent => cvedb::builtin_advisory(
-            context.distro,
-            "linux-kernel",
-            cve_id,
-        )
-        .map(|value| value.to_string()),
+        probe::Probe::Absent => {
+            let release = if context.os_release.version_codename.is_empty() {
+                context.os_release.version_id.as_str()
+            } else {
+                context.os_release.version_codename.as_str()
+            };
+            if cvedb::builtin_not_affected_for_release(
+                context.distro,
+                release,
+                "linux-kernel",
+                cve_id,
+            ) {
+                return (
+                    PatchState::NotAffected,
+                    format!("built-in vendor advisory marks {cve_id} not affected for release {release}"),
+                );
+            }
+            cvedb::builtin_advisory_for_release(
+                context.distro,
+                release,
+                "linux-kernel",
+                cve_id,
+            )
+            .map(|value| value.to_string())
+        }
         probe::Probe::Denied => {
             return (
                 PatchState::Unknown,
@@ -1706,12 +2399,6 @@ fn resolve_kernel_patch_state(
         let installed = match package.package_version.as_deref() {
             Some(value) => value,
             None => {
-                if changelog_mentions_cve(&package.changelog, cve_id) {
-                    return (
-                        PatchState::Patched,
-                        format!("installed kernel package changelog references {cve_id}; package version was unavailable"),
-                    );
-                }
                 return (
                     PatchState::Unknown,
                     format!("advisory fixed version {fixed} is known, but the running kernel package version could not be read"),
@@ -1739,7 +2426,7 @@ fn resolve_kernel_patch_state(
                 );
             }
             None => {
-                if changelog_mentions_cve(&package.changelog, cve_id) {
+                if changelog_mentions_cve_for_installed_package(context.distro, &package.changelog, package.package_version.as_deref(), cve_id) {
                     return (
                         PatchState::Patched,
                         format!("installed kernel package changelog references {cve_id}; native version comparator was unavailable"),
@@ -1756,7 +2443,7 @@ fn resolve_kernel_patch_state(
         }
     }
 
-    if changelog_mentions_cve(&package.changelog, cve_id) {
+    if changelog_mentions_cve_for_installed_package(context.distro, &package.changelog, package.package_version.as_deref(), cve_id) {
         return (
             PatchState::Patched,
             format!(
@@ -1808,11 +2495,6 @@ fn check_cves(
         ),
     }
 
-    let package_label = match (&package.package_name, &package.package_version) {
-        (Some(name), Some(version)) => Some(format!("{name}={version}")),
-        _ => None,
-    };
-
     let mut candidates = 0usize;
     let mut confirmed = 0usize;
     let mut suspected = 0usize;
@@ -1830,8 +2512,8 @@ fn check_cves(
 
         candidates += 1;
 
-        let mut reachability = Reachability::Reachable;
-        let mut reason = String::from("no additional exposure gate applies; this is not proof of exploitability");
+        let mut reachability = Reachability::Unknown;
+        let mut reason = String::from("no CVE-specific runtime exposure evidence has been established");
 
         if let Some(key) = cve.config {
             match config_enabled(config, key) {
@@ -1844,7 +2526,7 @@ fn check_cves(
                     reason = format!("{key} state is unknown because the running kernel config is unavailable");
                 }
                 Some(true) => {
-                    reason = format!("{key} is compiled in");
+                    reason = format!("{key} is compiled in; compilation alone does not establish runtime reachability");
                 }
             }
         }
@@ -1872,7 +2554,7 @@ fn check_cves(
                         reason = format!("{reason}; {module_name} built-in/loaded state is unknown");
                     }
                     Some(true) => {
-                        reason = format!("{reason}; {module_name} is built-in or currently loaded");
+                        reason = format!("{reason}; {module_name} is built-in or currently loaded, but this does not by itself establish CVE-specific reachability");
                     }
                 }
             }
@@ -1899,6 +2581,7 @@ fn check_cves(
             resolve_kernel_patch_state(context, cve.id, &package);
         let poc = validation::poc_for_gate(cve.gate);
         let verdict = match cvedb::emit_kernel_cve_with_package(
+            context,
             report,
             "kernel",
             cve,
@@ -1908,7 +2591,7 @@ fn check_cves(
             reason,
             patch_state,
             patch_reason,
-            package_label.clone(),
+            package.package_version.clone(),
             package.package_source.clone(),
             &poc,
             "Apply the vendor kernel update and confirm the advisory covers this CVE",
@@ -1945,30 +2628,31 @@ fn check_cves(
     report.info(
         "kernel",
         "cve_method",
-        "kernel release ranges select candidates only; each candidate is separately evaluated against kernel config, module evidence, runtime exposure gates, native package-manager version comparison, local/vendor advisories, and installed package changelog evidence; missing evidence remains unknown",
+        "kernel release ranges select candidates only; a version match alone cannot produce suspected or confirmed; suspected requires an applicable vendor advisory proving the active package is below the fixed version or a positive CVE-specific runtime exposure probe; config/module presence alone is not proof of runtime exploitability; missing evidence remains unknown",
     );
 }
 
 
-fn check_selftests(report: &mut Report) {
+fn check_selftests(config: &Option<HashMap<String, String>>, report: &mut Report) {
+    match config_enabled(config, "CONFIG_KUNIT") {
+        Some(true) => report.info("kernel", "kunit", "CONFIG_KUNIT is enabled in the available kernel build config; this does not prove KUnit tests were built or executed"),
+        Some(false) => report.info("kernel", "kunit", "CONFIG_KUNIT is disabled in the available kernel build config"),
+        None => report.unverified(Severity::Low, "kernel", "kunit", "CONFIG_KUNIT could not be established from the available kernel config"),
+    }
+
     let candidates = [
         "/usr/lib/kselftest",
         "/usr/libexec/kselftest",
         "/usr/lib/linux-tools/kselftest",
+        "/usr/src/linux/tools/testing/selftests",
+        "/sys/kernel/debug/kunit",
     ];
-
-    for candidate in candidates {
-        if Path::new(candidate).is_dir() {
-            report.info("kernel", "selftests", format!("present at {candidate}"));
-            return;
-        }
+    let found: Vec<&str> = candidates.iter().copied().filter(|candidate| Path::new(candidate).is_dir()).collect();
+    if found.is_empty() {
+        report.info("kernel", "selftests", "no standard KUnit/kselftest artefact directory was found; Rusken only checks availability and never runs kernel tests automatically");
+    } else {
+        report.info("kernel", "selftests", format!("test-related directories present: {}; presence does not establish test execution or passing results; Rusken did not run tests", found.join(", ")));
     }
-
-    report.info(
-        "kernel",
-        "selftests",
-        "not installed; only useful for kernel developers",
-    );
 }
 
 fn load_kernel_config(release: &str) -> Option<HashMap<String, String>> {
@@ -2161,6 +2845,10 @@ mod tests {
             CpuMitigationStatus::Vulnerable
         );
         assert_eq!(
+            classify_cpu_mitigation_status("Mitigation: Clear CPU buffers; SMT not vulnerable"),
+            CpuMitigationStatus::Mitigated
+        );
+        assert_eq!(
             classify_cpu_mitigation_status("Vulnerable: No microcode"),
             CpuMitigationStatus::Vulnerable
         );
@@ -2195,6 +2883,57 @@ mod tests {
         assert_eq!(pacman_owned_package("No package owns this file"), None);
     }
 
+
+    #[test]
+    fn intel_stepping_and_cpuid_match_comma_separated_values() {
+        assert!(intel_stepping_matches("5, 6, 7, 8", "7"));
+        assert!(intel_cpuid_matches("806F5, 806F6, 806F7, 806F8", "806F7"));
+        assert!(!intel_cpuid_matches("806F5, 806F6", "806F7"));
+    }
+
+    #[test]
+    fn intel_microcode_reference_uses_hex_revisions() {
+        assert_eq!(intel_microcode_meets_reference(Some("0x0000003e"), "0x3e"), Some(true));
+        assert_eq!(intel_microcode_meets_reference(Some("0x3d"), "0x3e"), Some(false));
+        assert_eq!(intel_microcode_meets_reference(None, "0x3e"), None);
+        // Intel's CSV can represent hexadecimal revisions without a 0x prefix.
+        assert_eq!(intel_microcode_meets_reference(Some("0x24000026"), "24000026"), Some(true));
+    }
+
+    #[test]
+    fn intel_hybrid_matching_accepts_whitespace_and_multiple_core_types() {
+        let info = IntelHybridInfo { hybrid_id: Some(0), core_type: Some(0x40) };
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15] = 0 - CPUID.0x1A.EAX[31:24] = 20, 40", info), Some(true));
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15] =0 CPUID.0x1A.EAX[31:24] = 40", info), Some(true));
+    }
+
+    #[test]
+    fn intel_family_model_and_signature_follow_cpuid_encoding() {
+        assert_eq!(intel_family_model_key(6, 63), Some(String::from("06_3FH")));
+        assert_eq!(intel_cpuid_signature(6, 63, 2), Some(String::from("306F2")));
+        // Intel's published Alder Lake table example: family 06, model 97h,
+        // stepping 2 has signature 90672.
+        assert_eq!(intel_cpuid_signature(6, 151, 2), Some(String::from("90672")));
+        assert_eq!(intel_stepping_key("11"), Some(String::from("B")));
+    }
+
+    #[test]
+    fn intel_csv_parser_preserves_quoted_commas_and_embedded_newlines() {
+        let rows = parse_csv_records("Family,Name,Mitigation\n06_97H,\"Alder Lake, Desktop\nMobile\",MCU\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][1], "Alder Lake, Desktop\nMobile");
+    }
+
+    #[test]
+    fn intel_hybrid_rows_require_the_requested_cpuid_bits() {
+        let info = IntelHybridInfo { hybrid_id: Some(1), core_type: Some(0x40) };
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1", info), Some(true));
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0,1", info), Some(true));
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0", info), Some(false));
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=40", info), Some(true));
+        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=20", info), Some(false));
+    }
+
     #[test]
     fn cpuinfo_summary_collects_microcode_and_missing_records() {
         let text = "processor : 0\nvendor_id : GenuineIntel\ncpu family : 6\nmodel : 158\nmodel name : Example CPU\nmicrocode : 0xea\n\nprocessor : 1\nvendor_id : GenuineIntel\ncpu family : 6\nmodel : 158\nmodel name : Example CPU\n";
@@ -2203,6 +2942,31 @@ mod tests {
         assert_eq!(summary.vendors, vec![String::from("GenuineIntel")]);
         assert_eq!(summary.microcode_versions, vec![String::from("0xea")]);
         assert_eq!(summary.x86_cpus_without_microcode, 1);
+    }
+
+    #[test]
+    fn changelog_cve_evidence_requires_exact_installed_package_version_and_current_stanza() {
+        let current = probe::Probe::Value(String::from(
+            "linux (6.1.120-1) bookworm; urgency=medium\n\n  * Fix CVE-2025-12345 in the kernel\n\nlinux (6.1.119-1) bookworm; urgency=medium\n\n  * Fix CVE-2025-99999\n",
+        ));
+        assert!(changelog_mentions_cve_for_installed_package(
+            Distro::Debian,
+            &current,
+            Some("6.1.120-1"),
+            "CVE-2025-12345",
+        ));
+        assert!(!changelog_mentions_cve_for_installed_package(
+            Distro::Debian,
+            &current,
+            Some("6.1.119-1"),
+            "CVE-2025-12345",
+        ));
+        assert!(!changelog_mentions_cve_for_installed_package(
+            Distro::Fedora,
+            &current,
+            Some("6.1.120-1"),
+            "CVE-2025-12345",
+        ));
     }
 
     #[test]
