@@ -48,7 +48,6 @@ impl Mount {
             .chain(self.super_options.iter())
             .find_map(|current| current.strip_prefix(&prefix))
     }
-
 }
 
 #[derive(Clone, Copy)]
@@ -313,7 +312,9 @@ fn check_overlay_cve(context: &ScanContext, mounts: &[Mount], report: &mut Repor
         match probe::config_enabled(&config, "CONFIG_OVERLAY_FS") {
             Some(false) => {
                 reachability = Reachability::NotReachable;
-                reason = String::from("CONFIG_OVERLAY_FS is not enabled in the inspected kernel configuration");
+                reason = String::from(
+                    "CONFIG_OVERLAY_FS is not enabled in the inspected kernel configuration",
+                );
             }
             Some(true) => {
                 reason = format!("{reason}; CONFIG_OVERLAY_FS is enabled");
@@ -326,9 +327,14 @@ fn check_overlay_cve(context: &ScanContext, mounts: &[Mount], report: &mut Repor
     }
 
     if reachability != Reachability::NotReachable {
-        let overlay_mounts = mounts.iter().filter(|mount| mount.fstype == "overlay").count();
+        let overlay_mounts = mounts
+            .iter()
+            .filter(|mount| mount.fstype == "overlay")
+            .count();
         if overlay_mounts > 0 {
-            reason = format!("{reason}; {overlay_mounts} overlayfs mount(s) are visible in this namespace");
+            reason = format!(
+                "{reason}; {overlay_mounts} overlayfs mount(s) are visible in this namespace"
+            );
         } else {
             reason = format!(
                 "{reason}; overlayfs is not currently mounted in this namespace; this alone does not establish or exclude exploitability"
@@ -376,7 +382,11 @@ fn check_util_linux_cves(context: &ScanContext, report: &mut Report) {
             return;
         }
         probe::Probe::Absent => {
-            report.info("mounts", "cve util-linux", "util-linux package metadata is unavailable");
+            report.info(
+                "mounts",
+                "cve util-linux",
+                "util-linux package metadata is unavailable",
+            );
             return;
         }
     };
@@ -440,7 +450,10 @@ fn check_util_linux_cves(context: &ScanContext, report: &mut Report) {
         )
         .with_reachability(reachability, reachability_reason.clone())
         .with_patch(patch, patch_reason)
-        .with_package(package_version.clone(), format!("native package {package_text}"))
+        .with_package(
+            package_version.clone(),
+            format!("native package {package_text}"),
+        )
         .with_context(context);
 
         validation::emit_cve(
@@ -600,7 +613,10 @@ fn find_mount_for_path<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount
 
 fn check_pseudo_filesystems(mounts: &[Mount], report: &mut Report) {
     for mount in mounts {
-        let policy = match PSEUDO_POLICIES.iter().find(|policy| policy.fstype == mount.fstype) {
+        let policy = match PSEUDO_POLICIES
+            .iter()
+            .find(|policy| policy.fstype == mount.fstype)
+        {
             Some(policy) => policy,
             None => continue,
         };
@@ -610,7 +626,11 @@ fn check_pseudo_filesystems(mounts: &[Mount], report: &mut Report) {
             report.clean(
                 "mounts",
                 format!("pseudo_fs:{}", mount.path),
-                format!("{} mounted with {}", mount.fstype, mount.mount_options.join(",")),
+                format!(
+                    "{} mounted with {}",
+                    mount.fstype,
+                    mount.mount_options.join(",")
+                ),
             );
         } else {
             report.suspected(
@@ -643,7 +663,12 @@ fn check_proc_hardening(mounts: &[Mount], report: &mut Report) {
             return;
         }
         None => {
-            report.unverified(Severity::Low, "mounts", "/proc_hidepid", "proc mount was not found");
+            report.unverified(
+                Severity::Low,
+                "mounts",
+                "/proc_hidepid",
+                "proc mount was not found",
+            );
             return;
         }
     };
@@ -790,7 +815,10 @@ fn parse_mountinfo_line(line: &str) -> Option<Mount> {
     }
 
     let mount_options = split_options(left_parts[5]);
-    let optional_fields = left_parts[6..].iter().map(|value| value.to_string()).collect();
+    let optional_fields = left_parts[6..]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
     let super_options = split_options(right_parts[2]);
 
     return Some(Mount {
@@ -897,7 +925,12 @@ mod tests {
         assert_eq!(parsed.fstype, "ext4");
         assert_eq!(parsed.device, "/dev/sda1");
         assert!(parsed.has("nosuid"));
-        assert!(parsed.optional_fields.iter().any(|value| value == "shared:7"));
+        assert!(
+            parsed
+                .optional_fields
+                .iter()
+                .any(|value| value == "shared:7")
+        );
     }
 
     #[test]
@@ -921,16 +954,16 @@ mod tests {
             mount("/var", "rw,nosuid"),
             mount("/var/tmp", "rw,nosuid,nodev"),
         ];
-        let found = find_mount_for_path(&mounts, Path::new("/var/tmp/cache"))
-            .expect("covering mount");
+        let found =
+            find_mount_for_path(&mounts, Path::new("/var/tmp/cache")).expect("covering mount");
         assert_eq!(found.path, "/var/tmp");
     }
 
     #[test]
     fn path_lookup_does_not_match_sibling_prefixes() {
         let mounts = vec![mount("/", "rw"), mount("/tmp", "rw,nosuid")];
-        let found = find_mount_for_path(&mounts, Path::new("/tmp2/file"))
-            .expect("root mount covers path");
+        let found =
+            find_mount_for_path(&mounts, Path::new("/tmp2/file")).expect("root mount covers path");
         assert_eq!(found.path, "/");
     }
 

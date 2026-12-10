@@ -10,11 +10,11 @@
 //! The result is a CONFIRMED, SUSPECTED, or UNVERIFIED decision that is kept
 //! separate from the severity of the underlying vulnerability.
 
-use crate::cve::evaluate;
 use crate::cve::CveRecord;
 use crate::cve::MatchResult;
 use crate::cve::PackageVersion;
 use crate::cve::Version;
+use crate::cve::evaluate;
 use crate::engine::Distro;
 use crate::engine::ScanContext;
 use crate::poc;
@@ -93,8 +93,6 @@ impl Verdict {
         }
     }
 }
-
-
 
 /// A kernel exposure gate that determines whether a CVE is reachable.
 ///
@@ -320,7 +318,11 @@ pub fn emit_cve(
         state.reachability_reason,
         state.poc.label(),
         state.poc_detail,
-        if state.functional_proof { "passed" } else { "not performed" },
+        if state.functional_proof {
+            "passed"
+        } else {
+            "not performed"
+        },
     );
 
     let title = format!("cve {}", record.id);
@@ -445,10 +447,7 @@ pub fn setuid_reachability(paths: &[&str], label: &'static str) -> (Reachability
     for path in paths {
         match probe::is_setuid(path) {
             Probe::Value(true) => {
-                return (
-                    Reachability::Reachable,
-                    format!("{label}: {path} is SUID"),
-                );
+                return (Reachability::Reachable, format!("{label}: {path} is SUID"));
             }
             Probe::Value(false) => {}
             Probe::Absent => {}
@@ -482,7 +481,9 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
         KernelGate::None => {
             return (
                 Reachability::Unknown,
-                String::from("no CVE-specific runtime exposure probe is defined; reachability remains unknown"),
+                String::from(
+                    "no CVE-specific runtime exposure probe is defined; reachability remains unknown",
+                ),
             );
         }
         KernelGate::Userns => {
@@ -591,9 +592,7 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
                     } else {
                         (
                             Reachability::Unknown,
-                            format!(
-                                "unrecognized kernel.unprivileged_bpf_disabled value: {value}"
-                            ),
+                            format!("unrecognized kernel.unprivileged_bpf_disabled value: {value}"),
                         )
                     }
                 }
@@ -611,47 +610,39 @@ pub fn evaluate_gate(gate: KernelGate) -> (Reachability, String) {
                 ),
             };
         }
-        KernelGate::Device(prefix) => {
-            match probe::first_device(prefix) {
-                Probe::Value(path) => {
-                    let proof = poc::device_read(&path);
-                    if proof.state == PocState::Reachable {
-                        return (
-                            Reachability::Reachable,
-                            format!("{path}; {}", proof.detail),
-                        );
-                    }
-                    if proof.state == PocState::Blocked {
-                        return (
-                            Reachability::NotReachable,
-                            format!("{path}; {}", proof.detail),
-                        );
-                    }
+        KernelGate::Device(prefix) => match probe::first_device(prefix) {
+            Probe::Value(path) => {
+                let proof = poc::device_read(&path);
+                if proof.state == PocState::Reachable {
+                    return (Reachability::Reachable, format!("{path}; {}", proof.detail));
+                }
+                if proof.state == PocState::Blocked {
                     return (
-                        Reachability::Unknown,
+                        Reachability::NotReachable,
                         format!("{path}; {}", proof.detail),
                     );
                 }
-                Probe::Absent => {
-                    return (
-                        Reachability::NotReachable,
-                        format!("no device node with prefix {prefix}"),
-                    );
-                }
-                Probe::Denied => {
-                    return (
-                        Reachability::Unknown,
-                        format!("cannot inspect /dev for {prefix}"),
-                    );
-                }
-                Probe::Error(error) => {
-                    return (
-                        Reachability::Unknown,
-                        format!("device probe error: {error}"),
-                    );
-                }
+                return (Reachability::Unknown, format!("{path}; {}", proof.detail));
             }
-        }
+            Probe::Absent => {
+                return (
+                    Reachability::NotReachable,
+                    format!("no device node with prefix {prefix}"),
+                );
+            }
+            Probe::Denied => {
+                return (
+                    Reachability::Unknown,
+                    format!("cannot inspect /dev for {prefix}"),
+                );
+            }
+            Probe::Error(error) => {
+                return (
+                    Reachability::Unknown,
+                    format!("device probe error: {error}"),
+                );
+            }
+        },
     }
 }
 
@@ -725,9 +716,7 @@ pub fn vendor_patch_state(context: &ScanContext, component: &str) -> (PatchState
         Distro::Other => {
             return (
                 PatchState::Unknown,
-                format!(
-                    "distribution of {component} is unrecognized; backport state is unknown"
-                ),
+                format!("distribution of {component} is unrecognized; backport state is unknown"),
             );
         }
     }
@@ -773,8 +762,7 @@ pub fn resolve_patch(
     // the sentinel value `not-affected`. This is positive evidence, not a
     // missing fixed version.
     if let Some(value) = &file_entry {
-        if value.eq_ignore_ascii_case("not-affected")
-            || value.eq_ignore_ascii_case("not affected")
+        if value.eq_ignore_ascii_case("not-affected") || value.eq_ignore_ascii_case("not affected")
         {
             return (
                 PatchState::NotAffected,
@@ -955,8 +943,8 @@ pub fn resolve_patch_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cve::range;
     use crate::cve::VersionRange;
+    use crate::cve::range;
 
     fn demo_record(ranges: &'static [VersionRange]) -> CveRecord<'static> {
         return CveRecord {
@@ -968,36 +956,26 @@ mod tests {
         };
     }
 
-    static DEMO_RANGES: &[VersionRange] = &[range(
-        Version::new(1, 0, 0, 0),
-        Version::new(2, 0, 0, 0),
-    )];
+    static DEMO_RANGES: &[VersionRange] =
+        &[range(Version::new(1, 0, 0, 0), Version::new(2, 0, 0, 0))];
 
     #[test]
     fn affected_reachable_unpatched_without_functional_proof_is_suspected() {
         // Reachability and a vulnerable version are not exploitability.
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport");
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unpatched, "no backport");
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
     #[test]
     fn affected_reachable_unpatched_with_functional_proof_is_confirmed() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_functional_proof(true);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_functional_proof(true);
         assert_eq!(evaluate_component(&record, &state), Verdict::Confirmed);
     }
 
@@ -1005,14 +983,10 @@ mod tests {
     fn not_applicable_poc_never_confirms_a_finding() {
         let record = demo_record(DEMO_RANGES);
         let proof = PocOutcome::new(PocState::NotApplicable, "no active proof was run");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_poc(&proof);
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
@@ -1020,14 +994,10 @@ mod tests {
     fn reachable_poc_alone_never_confirms_a_finding() {
         let record = demo_record(DEMO_RANGES);
         let proof = PocOutcome::new(PocState::Reachable, "surface opened");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_poc(&proof);
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
@@ -1039,45 +1009,30 @@ mod tests {
             id: "CVE-TEST-2",
             component: "demo",
             description: "demo",
-            ranges: &[range(
-                Version::new(9, 0, 0, 0),
-                Version::new(10, 0, 0, 0),
-            )],
+            ranges: &[range(Version::new(9, 0, 0, 0), Version::new(10, 0, 0, 0))],
             reference: "local",
         };
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 0, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unpatched, "vendor fixed version is newer");
+        let state = ComponentState::new("demo", Some(Version::new(1, 0, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unpatched, "vendor fixed version is newer");
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
     #[test]
     fn affected_reachable_unknown_patch_is_suspected() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Unknown, "vendor backport unknown");
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Unknown, "vendor backport unknown");
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
     #[test]
     fn affected_unreachable_is_not_reachable() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::NotReachable, "surface closed")
-        .with_patch(PatchState::Unpatched, "no backport");
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::NotReachable, "surface closed")
+            .with_patch(PatchState::Unpatched, "no backport");
         assert_eq!(evaluate_component(&record, &state), Verdict::NotReachable);
     }
 
@@ -1085,14 +1040,10 @@ mod tests {
     fn blocked_poc_with_unknown_reachability_remains_suspected() {
         let record = demo_record(DEMO_RANGES);
         let proof = PocOutcome::new(PocState::Blocked, "runtime restriction");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Unknown, "policy is inconclusive")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Unknown, "policy is inconclusive")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_poc(&proof);
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
@@ -1100,14 +1051,10 @@ mod tests {
     fn blocked_poc_cannot_confirm_even_when_reachability_conflicts() {
         let record = demo_record(DEMO_RANGES);
         let proof = PocOutcome::new(PocState::Blocked, "runtime restriction");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "passive policy allows the surface")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "passive policy allows the surface")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_poc(&proof);
         assert_eq!(evaluate_component(&record, &state), Verdict::Suspected);
     }
 
@@ -1115,38 +1062,26 @@ mod tests {
     fn explicitly_unreachable_surface_is_not_reachable() {
         let record = demo_record(DEMO_RANGES);
         let proof = PocOutcome::new(PocState::Blocked, "policy disabled");
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::NotReachable, "policy disabled")
-        .with_patch(PatchState::Unpatched, "no backport")
-        .with_poc(&proof);
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::NotReachable, "policy disabled")
+            .with_patch(PatchState::Unpatched, "no backport")
+            .with_poc(&proof);
         assert_eq!(evaluate_component(&record, &state), Verdict::NotReachable);
     }
 
     #[test]
     fn affected_patched_is_patched() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_reachability(Reachability::Reachable, "surface open")
-        .with_patch(PatchState::Patched, "backport present");
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_reachability(Reachability::Reachable, "surface open")
+            .with_patch(PatchState::Patched, "backport present");
         assert_eq!(evaluate_component(&record, &state), Verdict::Patched);
     }
 
     #[test]
     fn fixed_version_is_not_affected() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(2, 0, 0, 0)),
-            "test",
-        );
+        let state = ComponentState::new("demo", Some(Version::new(2, 0, 0, 0)), "test");
         assert_eq!(evaluate_component(&record, &state), Verdict::NotAffected);
     }
 
@@ -1178,12 +1113,8 @@ mod tests {
     fn blocked_userns_probe_without_decisive_sysctl_is_unknown() {
         // The live host may have different policy, so this path is covered by
         // a pure fallback helper test below rather than invoking unshare here.
-        let (reachability, _reason) = reachability_from_bool(
-            Probe::<bool>::Absent,
-            "open",
-            "closed",
-            "unknown",
-        );
+        let (reachability, _reason) =
+            reachability_from_bool(Probe::<bool>::Absent, "open", "closed", "unknown");
         assert_eq!(reachability, Reachability::Unknown);
     }
 
@@ -1196,33 +1127,23 @@ mod tests {
 
     #[test]
     fn closed_boolean_probe_is_not_reachable() {
-        let (reachability, reason) = reachability_from_bool(
-            Probe::Value(false),
-            "open",
-            "closed",
-            "unknown",
-        );
+        let (reachability, reason) =
+            reachability_from_bool(Probe::Value(false), "open", "closed", "unknown");
         assert_eq!(reachability, Reachability::NotReachable);
         assert_eq!(reason, "closed");
     }
 
     #[test]
     fn absent_boolean_probe_is_unknown() {
-        let (reachability, _reason) = reachability_from_bool(
-            Probe::<bool>::Absent,
-            "open",
-            "closed",
-            "unknown",
-        );
+        let (reachability, _reason) =
+            reachability_from_bool(Probe::<bool>::Absent, "open", "closed", "unknown");
         assert_eq!(reachability, Reachability::Unknown);
     }
 
     #[test]
     fn setuid_reachability_ignores_missing_paths() {
-        let (reachability, _reason) = setuid_reachability(
-            &["/usr/bin/rusken-not-a-real-binary"],
-            "test binary",
-        );
+        let (reachability, _reason) =
+            setuid_reachability(&["/usr/bin/rusken-not-a-real-binary"], "test binary");
         assert_eq!(reachability, Reachability::NotReachable);
     }
 
@@ -1354,8 +1275,13 @@ mod tests {
             ("CVE-2023-38408", "1:8.9p1-3ubuntu0.3"),
             ("CVE-2023-48795", "1:8.9p1-3ubuntu0.5"),
         ] {
-            let (patch, reason) =
-                resolve_patch(&context, "openssh", cve, Some(installed.clone()), &changelog);
+            let (patch, reason) = resolve_patch(
+                &context,
+                "openssh",
+                cve,
+                Some(installed.clone()),
+                &changelog,
+            );
             assert_eq!(patch, PatchState::Patched, "unexpected state for {cve}");
             assert!(reason.contains(fixed), "missing {fixed} for {cve}");
         }
@@ -1364,12 +1290,8 @@ mod tests {
     #[test]
     fn vendor_not_affected_overrides_an_affected_upstream_range() {
         let record = demo_record(DEMO_RANGES);
-        let state = ComponentState::new(
-            "demo",
-            Some(Version::new(1, 5, 0, 0)),
-            "test",
-        )
-        .with_patch(PatchState::NotAffected, "vendor says not affected");
+        let state = ComponentState::new("demo", Some(Version::new(1, 5, 0, 0)), "test")
+            .with_patch(PatchState::NotAffected, "vendor says not affected");
         assert_eq!(evaluate_component(&record, &state), Verdict::NotAffected);
     }
 
@@ -1418,10 +1340,7 @@ mod tests {
             true
         );
         assert_eq!(
-            changelog_contains_fix(
-                "  * Fix a buffer overflow (CVE-2023-4911)",
-                "CVE-2023-4911"
-            ),
+            changelog_contains_fix("  * Fix a buffer overflow (CVE-2023-4911)", "CVE-2023-4911"),
             true
         );
         assert_eq!(
@@ -1448,8 +1367,7 @@ mod tests {
         );
         assert_eq!(patch, PatchState::Unknown);
 
-        let fix: Probe<String> =
-            Probe::Value("  * Fix iconv overflow (CVE-2024-2961)".to_string());
+        let fix: Probe<String> = Probe::Value("  * Fix iconv overflow (CVE-2024-2961)".to_string());
         let (patch, _reason) = resolve_patch(
             &context,
             "glibc",
@@ -1464,8 +1382,7 @@ mod tests {
     fn missing_installed_package_keeps_advisory_unknown() {
         let context = test_context(Distro::Ubuntu, "jammy");
         let changelog: Probe<String> = Probe::Absent;
-        let (patch, _reason) =
-            resolve_patch(&context, "glibc", "CVE-2024-2961", None, &changelog);
+        let (patch, _reason) = resolve_patch(&context, "glibc", "CVE-2024-2961", None, &changelog);
         assert_eq!(patch, PatchState::Unknown);
     }
 }

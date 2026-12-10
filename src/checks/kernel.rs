@@ -69,7 +69,11 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     report.info(
         "kernel",
         "distribution",
-        format!("{} ({})", context.distro.label(), context.os_release.pretty_name),
+        format!(
+            "{} ({})",
+            context.distro.label(),
+            context.os_release.pretty_name
+        ),
     );
     report.info("kernel", "privilege", context.privilege.describe());
 
@@ -112,13 +116,11 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     check_selftests(&config, report);
 }
 
-
 fn parse_kernel_version(release: &str) -> Option<Version> {
     // Distro releases commonly append ABI/flavour suffixes (for example
     // 6.8.0-56-generic). Version::parse owns the numeric version semantics.
     return Version::parse(release);
 }
-
 
 fn check_version_age(release: &str, report: &mut Report) {
     match parse_kernel_version(release) {
@@ -197,9 +199,11 @@ fn parse_kernel_cmdline(text: &str) -> Vec<String> {
 
 fn last_parameter_value<'a>(tokens: &'a [String], key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
-    tokens.iter().rev().find_map(|token| token.strip_prefix(&prefix))
+    tokens
+        .iter()
+        .rev()
+        .find_map(|token| token.strip_prefix(&prefix))
 }
-
 
 fn check_cmdline(tokens: &Option<Vec<String>>, report: &mut Report) {
     let tokens = match tokens {
@@ -208,26 +212,54 @@ fn check_cmdline(tokens: &Option<Vec<String>>, report: &mut Report) {
     };
 
     let disabled_flags: &[(&str, Severity, &str)] = &[
-        ("nopti", Severity::Medium, "page-table isolation is explicitly disabled"),
+        (
+            "nopti",
+            Severity::Medium,
+            "page-table isolation is explicitly disabled",
+        ),
         ("nosmap", Severity::Medium, "SMAP is explicitly disabled"),
         ("nosmep", Severity::Medium, "SMEP is explicitly disabled"),
-        ("nokaslr", Severity::Medium, "kernel address-space layout randomization is explicitly disabled"),
+        (
+            "nokaslr",
+            Severity::Medium,
+            "kernel address-space layout randomization is explicitly disabled",
+        ),
     ];
 
     for (parameter, severity, reason) in disabled_flags {
         if tokens.iter().any(|token| token.as_str() == *parameter) {
-            report.suspected(*severity, "kernel", "cmdline", format!("{parameter}: {reason}"));
+            report.suspected(
+                *severity,
+                "kernel",
+                "cmdline",
+                format!("{parameter}: {reason}"),
+            );
         }
     }
 
     if last_parameter_value(tokens, "mitigations") == Some("off") {
-        report.suspected(Severity::High, "kernel", "cmdline", "mitigations=off: CPU vulnerability mitigations are explicitly disabled");
+        report.suspected(
+            Severity::High,
+            "kernel",
+            "cmdline",
+            "mitigations=off: CPU vulnerability mitigations are explicitly disabled",
+        );
     }
     if last_parameter_value(tokens, "page_poison") == Some("0") {
-        report.suspected(Severity::Low, "kernel", "cmdline", "page_poison=0: page poisoning is explicitly disabled");
+        report.suspected(
+            Severity::Low,
+            "kernel",
+            "cmdline",
+            "page_poison=0: page poisoning is explicitly disabled",
+        );
     }
     if last_parameter_value(tokens, "init_on_alloc") == Some("0") {
-        report.suspected(Severity::Low, "kernel", "cmdline", "init_on_alloc=0: allocation initialization is explicitly disabled");
+        report.suspected(
+            Severity::Low,
+            "kernel",
+            "cmdline",
+            "init_on_alloc=0: allocation initialization is explicitly disabled",
+        );
     }
 
     if tokens.iter().any(|token| token == "nokaslr") == false {
@@ -259,7 +291,6 @@ fn check_cmdline(tokens: &Option<Vec<String>>, report: &mut Report) {
         ),
     }
 }
-
 
 fn check_secure_boot(report: &mut Report) {
     let directory = Path::new("/sys/firmware/efi/efivars");
@@ -314,11 +345,7 @@ fn check_secure_boot(report: &mut Report) {
             );
         }
         None => {
-            report.inaccessible(
-                "kernel",
-                "secure boot",
-                "state could not be determined",
-            );
+            report.inaccessible("kernel", "secure boot", "state could not be determined");
         }
     }
 }
@@ -401,7 +428,6 @@ fn check_modules(report: &mut Report) {
     );
 }
 
-
 /// Enumerate device-to-driver bindings exposed by sysfs. This only inventories
 /// bindings; it does not claim that a driver is vulnerable or audit its code.
 fn check_driver_bindings(report: &mut Report) {
@@ -463,7 +489,11 @@ fn check_driver_bindings(report: &mut Report) {
 
     let details = format!(
         "buses={bus_count}; devices_seen={device_count}; devices_with_driver_binding={bound_count}; unique_bound_drivers={}; unreadable_entries={unreadable_count}; truncated={truncated}; sysfs binding inventory only, not driver vulnerability analysis",
-        if drivers.is_empty() { String::from("none observed") } else { drivers.into_iter().collect::<Vec<_>>().join(", ") }
+        if drivers.is_empty() {
+            String::from("none observed")
+        } else {
+            drivers.into_iter().collect::<Vec<_>>().join(", ")
+        }
     );
     if device_count == 0 && unreadable_count > 0 {
         report.unverified(Severity::Low, "kernel", "driver_bindings", details);
@@ -474,7 +504,11 @@ fn check_driver_bindings(report: &mut Report) {
 
 fn check_initramfs(release: &str, in_container: bool, report: &mut Report) {
     if in_container {
-        report.info("kernel", "initramfs", "container mount namespace does not provide reliable host boot-artifact visibility");
+        report.info(
+            "kernel",
+            "initramfs",
+            "container mount namespace does not provide reliable host boot-artifact visibility",
+        );
         return;
     }
 
@@ -486,20 +520,25 @@ fn check_initramfs(release: &str, in_container: bool, report: &mut Report) {
 
     for candidate in &candidates {
         if Path::new(candidate).is_file() {
-            report.info("kernel", "initramfs", format!("matching boot image found at {candidate}"));
+            report.info(
+                "kernel",
+                "initramfs",
+                format!("matching boot image found at {candidate}"),
+            );
             return;
         }
     }
 
-    let uki_directories = [
-        "/boot/efi/EFI/Linux",
-        "/efi/EFI/Linux",
-        "/boot/EFI/Linux",
-    ];
+    let uki_directories = ["/boot/efi/EFI/Linux", "/efi/EFI/Linux", "/boot/EFI/Linux"];
     for directory in uki_directories {
         if let Ok(entries) = fs::read_dir(directory) {
             for entry in entries.flatten() {
-                if entry.path().extension().map(|extension| extension == "efi").unwrap_or(false) {
+                if entry
+                    .path()
+                    .extension()
+                    .map(|extension| extension == "efi")
+                    .unwrap_or(false)
+                {
                     report.info("kernel", "initramfs", format!("Unified Kernel Image candidate found in {directory}; release association is not inferred"));
                     return;
                 }
@@ -513,7 +552,6 @@ fn check_initramfs(release: &str, in_container: bool, report: &mut Report) {
         format!("no standard initramfs image for {release} was found; kernels with built-in drivers, UKI layouts, and custom boot layouts may not require a separate image"),
     );
 }
-
 
 fn check_grub(release: &str, report: &mut Report) {
     let candidates = [
@@ -542,12 +580,16 @@ fn check_grub(release: &str, report: &mut Report) {
     }
 
     if unreadable {
-        report.unverified(Severity::Low, "kernel", "grub", "one or more standard GRUB configuration paths exist but could not be read");
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "grub",
+            "one or more standard GRUB configuration paths exist but could not be read",
+        );
     } else {
         report.info("kernel", "grub", "GRUB configuration was not found in standard locations; another boot manager may be in use");
     }
 }
-
 
 const KMSG_NONBLOCK: i32 = 0x800; // Linux O_NONBLOCK
 const MAX_KERNEL_LOG_BYTES: usize = 1024 * 1024;
@@ -634,11 +676,19 @@ fn check_dmesg(report: &mut Report) {
     }
 
     if hits.is_empty() {
-        report.clean("kernel", "kernel_log", "no known kernel-fault markers were found in the readable kernel ring buffer");
+        report.clean(
+            "kernel",
+            "kernel_log",
+            "no known kernel-fault markers were found in the readable kernel ring buffer",
+        );
         return;
     }
 
-    let details = format!("{} diagnostic record(s): {}; ring-buffer entries may be historical and require timestamp/context review", hits.len(), hits.join(" | "));
+    let details = format!(
+        "{} diagnostic record(s): {}; ring-buffer entries may be historical and require timestamp/context review",
+        hits.len(),
+        hits.join(" | ")
+    );
     if serious {
         report.suspected(Severity::Medium, "kernel", "kernel_log", details);
     } else {
@@ -646,12 +696,15 @@ fn check_dmesg(report: &mut Report) {
     }
 }
 
-
 fn check_tainted(report: &mut Report) {
     let text = match fs::read_to_string("/proc/sys/kernel/tainted") {
         Ok(text) => text,
         Err(error) => {
-            report.inaccessible("kernel", "tainted", format!("kernel taint state is unavailable: {error}"));
+            report.inaccessible(
+                "kernel",
+                "tainted",
+                format!("kernel taint state is unavailable: {error}"),
+            );
             return;
         }
     };
@@ -659,7 +712,12 @@ fn check_tainted(report: &mut Report) {
     let value = match text.trim().parse::<u64>() {
         Ok(value) => value,
         Err(error) => {
-            report.unverified(Severity::Low, "kernel", "tainted", format!("invalid taint value: {error}"));
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "tainted",
+                format!("invalid taint value: {error}"),
+            );
             return;
         }
     };
@@ -681,14 +739,16 @@ fn check_tainted(report: &mut Report) {
         decoded.push(format!("unknown/vendor-specific bits: 0x{unknown_bits:x}"));
     }
 
-    let details = format!("taint=0x{value:x}; {}; taint records kernel provenance and is not by itself proof of compromise", decoded.join("; "));
+    let details = format!(
+        "taint=0x{value:x}; {}; taint records kernel provenance and is not by itself proof of compromise",
+        decoded.join("; ")
+    );
     if (value & (1u64 << 7)) != 0 {
         report.suspected(Severity::Medium, "kernel", "tainted", details);
     } else {
         report.info("kernel", "tainted", details);
     }
 }
-
 
 fn read_sysctl(path: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
@@ -754,12 +814,15 @@ fn check_userns(report: &mut Report) {
     }
 }
 
-
 fn check_bpf(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/unprivileged_bpf_disabled") {
         Some(value) => value,
         None => {
-            report.info("kernel", "bpf", "unprivileged BPF policy sysctl is not exposed by this kernel");
+            report.info(
+                "kernel",
+                "bpf",
+                "unprivileged BPF policy sysctl is not exposed by this kernel",
+            );
             return;
         }
     };
@@ -771,7 +834,6 @@ fn check_bpf(report: &mut Report) {
         _ => report.unverified(Severity::Low, "kernel", "bpf", format!("unrecognized unprivileged_bpf_disabled value {value}")),
     }
 }
-
 
 fn check_perf(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/perf_event_paranoid") {
@@ -790,7 +852,6 @@ fn check_perf(report: &mut Report) {
     }
 }
 
-
 fn check_kptr(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/kptr_restrict") {
         Some(value) => value,
@@ -806,7 +867,6 @@ fn check_kptr(report: &mut Report) {
         _ => report.unverified(Severity::Low, "kernel", "kptr_restrict", format!("unrecognized value {value}")),
     }
 }
-
 
 fn check_ptrace(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/yama/ptrace_scope") {
@@ -824,7 +884,6 @@ fn check_ptrace(report: &mut Report) {
     }
 }
 
-
 fn check_aslr(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/randomize_va_space") {
         Some(value) => value,
@@ -835,13 +894,30 @@ fn check_aslr(report: &mut Report) {
     };
 
     match value.as_str() {
-        "0" => report.suspected(Severity::Medium, "kernel", "aslr", "address-space randomization is disabled"),
-        "1" => report.info("kernel", "aslr", "partial address-space randomization is enabled; heap randomization is not included"),
-        "2" => report.clean("kernel", "aslr", "full address-space randomization policy is enabled"),
-        _ => report.unverified(Severity::Low, "kernel", "aslr", format!("unrecognized randomize_va_space value {value}")),
+        "0" => report.suspected(
+            Severity::Medium,
+            "kernel",
+            "aslr",
+            "address-space randomization is disabled",
+        ),
+        "1" => report.info(
+            "kernel",
+            "aslr",
+            "partial address-space randomization is enabled; heap randomization is not included",
+        ),
+        "2" => report.clean(
+            "kernel",
+            "aslr",
+            "full address-space randomization policy is enabled",
+        ),
+        _ => report.unverified(
+            Severity::Low,
+            "kernel",
+            "aslr",
+            format!("unrecognized randomize_va_space value {value}"),
+        ),
     }
 }
-
 
 fn check_mmap_min_addr(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/vm/mmap_min_addr") {
@@ -859,24 +935,43 @@ fn check_mmap_min_addr(report: &mut Report) {
     }
 }
 
-
 fn check_io_uring(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/io_uring_disabled") {
         Some(value) => value,
         None => {
-            report.info("kernel", "io_uring", "io_uring_disabled is not exposed by this kernel");
+            report.info(
+                "kernel",
+                "io_uring",
+                "io_uring_disabled is not exposed by this kernel",
+            );
             return;
         }
     };
 
     match value.as_str() {
-        "0" => report.info("kernel", "io_uring", "io_uring creation is available subject to credentials and kernel policy"),
-        "1" => report.clean("kernel", "io_uring", "io_uring is disabled for unprivileged callers outside the configured group"),
-        "2" => report.clean("kernel", "io_uring", "creation of new io_uring instances is disabled for all callers"),
-        _ => report.unverified(Severity::Low, "kernel", "io_uring", format!("unrecognized io_uring_disabled value {value}")),
+        "0" => report.info(
+            "kernel",
+            "io_uring",
+            "io_uring creation is available subject to credentials and kernel policy",
+        ),
+        "1" => report.clean(
+            "kernel",
+            "io_uring",
+            "io_uring is disabled for unprivileged callers outside the configured group",
+        ),
+        "2" => report.clean(
+            "kernel",
+            "io_uring",
+            "creation of new io_uring instances is disabled for all callers",
+        ),
+        _ => report.unverified(
+            Severity::Low,
+            "kernel",
+            "io_uring",
+            format!("unrecognized io_uring_disabled value {value}"),
+        ),
     }
 }
-
 
 fn check_kexec(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/kexec_load_disabled") {
@@ -894,23 +989,38 @@ fn check_kexec(report: &mut Report) {
     }
 }
 
-
 fn check_userfaultfd(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/vm/unprivileged_userfaultfd") {
         Some(value) => value,
         None => {
-            report.info("kernel", "userfaultfd", "unprivileged_userfaultfd is not exposed");
+            report.info(
+                "kernel",
+                "userfaultfd",
+                "unprivileged_userfaultfd is not exposed",
+            );
             return;
         }
     };
 
     match value.as_str() {
-        "0" => report.clean("kernel", "userfaultfd", "unprivileged userfaultfd is disabled"),
-        "1" => report.info("kernel", "userfaultfd", "unprivileged userfaultfd is enabled; review whether workloads require this capability"),
-        _ => report.unverified(Severity::Low, "kernel", "userfaultfd", format!("unrecognized value {value}")),
+        "0" => report.clean(
+            "kernel",
+            "userfaultfd",
+            "unprivileged userfaultfd is disabled",
+        ),
+        "1" => report.info(
+            "kernel",
+            "userfaultfd",
+            "unprivileged userfaultfd is enabled; review whether workloads require this capability",
+        ),
+        _ => report.unverified(
+            Severity::Low,
+            "kernel",
+            "userfaultfd",
+            format!("unrecognized value {value}"),
+        ),
     }
 }
-
 
 fn check_filesystem_protections(report: &mut Report) {
     // Level 1 enables the conventional sticky-directory protections. Level 2
@@ -936,29 +1046,71 @@ fn check_filesystem_protections(report: &mut Report) {
                     if number >= minimum {
                         compliant += 1;
                     } else {
-                        deviations.push(format!("{}={number} (baseline >= {minimum})", path.rsplit('/').next().unwrap_or(path)));
+                        deviations.push(format!(
+                            "{}={number} (baseline >= {minimum})",
+                            path.rsplit('/').next().unwrap_or(path)
+                        ));
                     }
                 }
-                Err(_) => unavailable.push(format!("{} has invalid value {value}", path.rsplit('/').next().unwrap_or(path))),
+                Err(_) => unavailable.push(format!(
+                    "{} has invalid value {value}",
+                    path.rsplit('/').next().unwrap_or(path)
+                )),
             },
-            None => unavailable.push(format!("{} unavailable", path.rsplit('/').next().unwrap_or(path))),
+            None => unavailable.push(format!(
+                "{} unavailable",
+                path.rsplit('/').next().unwrap_or(path)
+            )),
         }
     }
 
     if available == 0 {
-        report.unverified(Severity::Low, "kernel", "fs_protected", format!("none of the {} filesystem hardening sysctls could be validated: {}", checks.len(), unavailable.join(", ")));
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "fs_protected",
+            format!(
+                "none of the {} filesystem hardening sysctls could be validated: {}",
+                checks.len(),
+                unavailable.join(", ")
+            ),
+        );
         return;
     }
 
     if deviations.is_empty() && unavailable.is_empty() {
-        report.clean("kernel", "fs_protected", format!("{compliant}/{available} available filesystem protections meet the baseline"));
+        report.clean(
+            "kernel",
+            "fs_protected",
+            format!("{compliant}/{available} available filesystem protections meet the baseline"),
+        );
     } else if deviations.is_empty() {
-        report.unverified(Severity::Low, "kernel", "fs_protected", format!("{compliant}/{available} available protections meet the baseline; {}", unavailable.join(", ")));
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "fs_protected",
+            format!(
+                "{compliant}/{available} available protections meet the baseline; {}",
+                unavailable.join(", ")
+            ),
+        );
     } else {
-        report.suspected(Severity::Low, "kernel", "fs_protected", format!("{}; {}", deviations.join(", "), if unavailable.is_empty() { String::from("all policy controls were readable") } else { unavailable.join(", ") }));
+        report.suspected(
+            Severity::Low,
+            "kernel",
+            "fs_protected",
+            format!(
+                "{}; {}",
+                deviations.join(", "),
+                if unavailable.is_empty() {
+                    String::from("all policy controls were readable")
+                } else {
+                    unavailable.join(", ")
+                }
+            ),
+        );
     }
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CpuMitigationStatus {
@@ -983,9 +1135,9 @@ fn classify_cpu_mitigation_status(value: &str) -> CpuMitigationStatus {
     // A status may include a residual clause such as "SMT not vulnerable".
     // Treat only a positive occurrence of the word as vulnerability evidence;
     // a raw substring match would misclassify "not vulnerable" as vulnerable.
-    let has_positive_vulnerable_marker = lower.match_indices("vulnerable").any(|(index, _)| {
-        !lower[..index].trim_end().ends_with("not")
-    });
+    let has_positive_vulnerable_marker = lower
+        .match_indices("vulnerable")
+        .any(|(index, _)| !lower[..index].trim_end().ends_with("not"));
     if lower.starts_with("vulnerable")
         || has_positive_vulnerable_marker
         || lower.starts_with("no microcode")
@@ -995,10 +1147,7 @@ fn classify_cpu_mitigation_status(value: &str) -> CpuMitigationStatus {
         return CpuMitigationStatus::Vulnerable;
     }
 
-    if lower.is_empty()
-        || lower.starts_with("unknown")
-        || lower.contains("host state unknown")
-    {
+    if lower.is_empty() || lower.starts_with("unknown") || lower.contains("host state unknown") {
         return CpuMitigationStatus::Unknown;
     }
 
@@ -1180,16 +1329,36 @@ fn consume_cpuinfo_record(record: &HashMap<String, String>, summary: &mut CpuInf
     let variant = record.get("CPU variant").cloned();
     let revision = record.get("CPU revision").cloned();
 
-    if let Some(value) = vendor_id.as_deref() { push_unique(&mut summary.vendors, value); }
-    if let Some(value) = model_name.as_deref() { push_unique(&mut summary.model_names, value); }
-    if let Some(value) = family { push_unique(&mut summary.families, &value.to_string()); }
-    if let Some(value) = model { push_unique(&mut summary.models, &value.to_string()); }
-    if let Some(value) = stepping.as_deref() { push_unique(&mut summary.steppings, value); }
-    if let Some(value) = microcode.as_deref() { push_unique(&mut summary.microcode_versions, value); }
-    if let Some(value) = implementer.as_deref() { push_unique(&mut summary.implementers, value); }
-    if let Some(value) = part.as_deref() { push_unique(&mut summary.parts, value); }
-    if let Some(value) = variant.as_deref() { push_unique(&mut summary.variants, value); }
-    if let Some(value) = revision.as_deref() { push_unique(&mut summary.revisions, value); }
+    if let Some(value) = vendor_id.as_deref() {
+        push_unique(&mut summary.vendors, value);
+    }
+    if let Some(value) = model_name.as_deref() {
+        push_unique(&mut summary.model_names, value);
+    }
+    if let Some(value) = family {
+        push_unique(&mut summary.families, &value.to_string());
+    }
+    if let Some(value) = model {
+        push_unique(&mut summary.models, &value.to_string());
+    }
+    if let Some(value) = stepping.as_deref() {
+        push_unique(&mut summary.steppings, value);
+    }
+    if let Some(value) = microcode.as_deref() {
+        push_unique(&mut summary.microcode_versions, value);
+    }
+    if let Some(value) = implementer.as_deref() {
+        push_unique(&mut summary.implementers, value);
+    }
+    if let Some(value) = part.as_deref() {
+        push_unique(&mut summary.parts, value);
+    }
+    if let Some(value) = variant.as_deref() {
+        push_unique(&mut summary.variants, value);
+    }
+    if let Some(value) = revision.as_deref() {
+        push_unique(&mut summary.revisions, value);
+    }
 
     let is_x86 = vendor_id.is_some() || family.is_some();
     if is_x86 && microcode.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -1293,22 +1462,50 @@ fn check_cpu_runtime_identity(report: &mut Report) -> CpuInfoSummary {
         report.info(
             "kernel",
             "cpu_microcode",
-            format!("microcode revision(s) exposed by the running kernel: {}", summary.microcode_versions.join(", ")),
+            format!(
+                "microcode revision(s) exposed by the running kernel: {}",
+                summary.microcode_versions.join(", ")
+            ),
         );
     }
 
     match fs::read_to_string("/sys/devices/system/cpu/smt/active") {
         Ok(value) => match value.trim() {
-            "1" => report.info("kernel", "smt", "SMT is active according to the kernel sysfs interface"),
-            "0" => report.info("kernel", "smt", "SMT is inactive according to the kernel sysfs interface"),
-            other => report.unverified(Severity::Low, "kernel", "smt", format!("unrecognized SMT active state: {other}")),
+            "1" => report.info(
+                "kernel",
+                "smt",
+                "SMT is active according to the kernel sysfs interface",
+            ),
+            "0" => report.info(
+                "kernel",
+                "smt",
+                "SMT is inactive according to the kernel sysfs interface",
+            ),
+            other => report.unverified(
+                Severity::Low,
+                "kernel",
+                "smt",
+                format!("unrecognized SMT active state: {other}"),
+            ),
         },
-        Err(_) => report.info("kernel", "smt", "SMT active-state sysfs interface is unavailable; state is not inferred"),
+        Err(_) => report.info(
+            "kernel",
+            "smt",
+            "SMT active-state sysfs interface is unavailable; state is not inferred",
+        ),
     }
 
     match fs::read_to_string("/sys/devices/system/cpu/smt/control") {
-        Ok(value) => report.info("kernel", "smt_control", format!("kernel SMT control policy: {}", value.trim())),
-        Err(_) => report.info("kernel", "smt_control", "SMT control policy is not exposed by this kernel"),
+        Ok(value) => report.info(
+            "kernel",
+            "smt_control",
+            format!("kernel SMT control policy: {}", value.trim()),
+        ),
+        Err(_) => report.info(
+            "kernel",
+            "smt_control",
+            "SMT control policy is not exposed by this kernel",
+        ),
     }
 
     return summary;
@@ -1370,7 +1567,10 @@ fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
 
 fn parse_decimal_or_hex(value: &str) -> Option<u32> {
     let trimmed = value.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         return u32::from_str_radix(hex, 16).ok();
     }
     return trimmed.parse::<u32>().ok();
@@ -1385,11 +1585,18 @@ fn intel_family_model_key(family: u32, model: u32) -> Option<String> {
 
 fn intel_stepping_key(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
     if let Ok(decimal) = trimmed.parse::<u32>() {
         return Some(format!("{decimal:X}"));
     }
-    return Some(trimmed.trim_start_matches("0x").trim_start_matches("0X").to_ascii_uppercase());
+    return Some(
+        trimmed
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .to_ascii_uppercase(),
+    );
 }
 
 fn intel_cpuid_signature(family: u32, model: u32, stepping: u32) -> Option<String> {
@@ -1422,7 +1629,9 @@ fn intel_hybrid_info() -> IntelHybridInfo {
     // the logical CPU on which Rusken executes; on hybrid/migrating systems it
     // cannot prove that every logical CPU exposes the same core type.
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
-    if max_leaf < 7 { return IntelHybridInfo::default(); }
+    if max_leaf < 7 {
+        return IntelHybridInfo::default();
+    }
     let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
     let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
     let core_type = if max_leaf >= 0x1a {
@@ -1430,13 +1639,18 @@ fn intel_hybrid_info() -> IntelHybridInfo {
     } else {
         None
     };
-    return IntelHybridInfo { hybrid_id, core_type };
+    return IntelHybridInfo {
+        hybrid_id,
+        core_type,
+    };
 }
 
 #[cfg(target_arch = "x86")]
 fn intel_hybrid_info() -> IntelHybridInfo {
     let max_leaf = core::arch::x86::__cpuid(0).eax;
-    if max_leaf < 7 { return IntelHybridInfo::default(); }
+    if max_leaf < 7 {
+        return IntelHybridInfo::default();
+    }
     let leaf7 = core::arch::x86::__cpuid_count(7, 0);
     let hybrid_id = Some(((leaf7.edx >> 15) & 1) as u8);
     let core_type = if max_leaf >= 0x1a {
@@ -1444,11 +1658,16 @@ fn intel_hybrid_info() -> IntelHybridInfo {
     } else {
         None
     };
-    return IntelHybridInfo { hybrid_id, core_type };
+    return IntelHybridInfo {
+        hybrid_id,
+        core_type,
+    };
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-fn intel_hybrid_info() -> IntelHybridInfo { return IntelHybridInfo::default(); }
+fn intel_hybrid_info() -> IntelHybridInfo {
+    return IntelHybridInfo::default();
+}
 
 #[derive(Clone, Debug)]
 struct IntelCpuIdentity {
@@ -1461,29 +1680,58 @@ struct IntelCpuIdentity {
 fn intel_identities(summary: &CpuInfoSummary) -> Vec<IntelCpuIdentity> {
     let mut identities: Vec<IntelCpuIdentity> = Vec::new();
     for record in &summary.records {
-        if record.vendor_id.as_deref() != Some("GenuineIntel") { continue; }
-        let (family, model, stepping) = match (record.family, record.model, record.stepping.as_deref()) {
-            (Some(family), Some(model), Some(stepping)) => (family, model, stepping),
-            _ => continue,
+        if record.vendor_id.as_deref() != Some("GenuineIntel") {
+            continue;
+        }
+        let (family, model, stepping) =
+            match (record.family, record.model, record.stepping.as_deref()) {
+                (Some(family), Some(model), Some(stepping)) => (family, model, stepping),
+                _ => continue,
+            };
+        let family_model = match intel_family_model_key(family, model) {
+            Some(value) => value,
+            None => continue,
         };
-        let family_model = match intel_family_model_key(family, model) { Some(value) => value, None => continue };
-        let stepping_key = match intel_stepping_key(stepping) { Some(value) => value, None => continue };
-        let stepping_numeric = match parse_decimal_or_hex(stepping) { Some(value) => value, None => continue };
-        let cpuid = match intel_cpuid_signature(family, model, stepping_numeric) { Some(value) => value, None => continue };
-        let microcode = record.microcode.as_deref().map(str::trim).filter(|value| value.is_empty() == false).map(str::to_string);
-        if identities.iter().any(|item| item.family_model == family_model
-            && item.stepping == stepping_key
-            && item.cpuid == cpuid
-            && item.microcode == microcode) == false
+        let stepping_key = match intel_stepping_key(stepping) {
+            Some(value) => value,
+            None => continue,
+        };
+        let stepping_numeric = match parse_decimal_or_hex(stepping) {
+            Some(value) => value,
+            None => continue,
+        };
+        let cpuid = match intel_cpuid_signature(family, model, stepping_numeric) {
+            Some(value) => value,
+            None => continue,
+        };
+        let microcode = record
+            .microcode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| value.is_empty() == false)
+            .map(str::to_string);
+        if identities.iter().any(|item| {
+            item.family_model == family_model
+                && item.stepping == stepping_key
+                && item.cpuid == cpuid
+                && item.microcode == microcode
+        }) == false
         {
-            identities.push(IntelCpuIdentity { family_model, stepping: stepping_key, cpuid, microcode });
+            identities.push(IntelCpuIdentity {
+                family_model,
+                stepping: stepping_key,
+                cpuid,
+                microcode,
+            });
         }
     }
     return identities;
 }
 
 fn csv_index(header: &[String], name: &str) -> Option<usize> {
-    header.iter().position(|value| value.trim().eq_ignore_ascii_case(name))
+    header
+        .iter()
+        .position(|value| value.trim().eq_ignore_ascii_case(name))
 }
 
 fn intel_stepping_matches(row: &str, stepping: &str) -> bool {
@@ -1553,7 +1801,9 @@ fn intel_cpuid_expression_value<'a>(requirement: &'a str, marker: &str) -> Optio
     // `...EDX[15]=0 - CPUID.0x1A...`). Exclude that delimiter from the first
     // predicate's value before parsing it as a bit/hex value.
     let value = value[..end].trim().trim_end_matches('-').trim();
-    if value.is_empty() { return None; }
+    if value.is_empty() {
+        return None;
+    }
     return Some(value);
 }
 
@@ -1632,7 +1882,12 @@ fn read_intel_processor_dataset() -> Result<(String, String), String> {
 }
 
 fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report) {
-    if summary.vendors.iter().any(|vendor| vendor == "GenuineIntel") == false {
+    if summary
+        .vendors
+        .iter()
+        .any(|vendor| vendor == "GenuineIntel")
+        == false
+    {
         report.info("kernel", "intel_cpu_advisories", "Intel affected-processor matching skipped: /proc/cpuinfo does not identify a GenuineIntel CPU");
         return;
     }
@@ -1652,20 +1907,63 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
     };
     let rows = parse_csv_records(&text);
     if rows.len() < 2 {
-        report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("Intel dataset at {dataset_path} contains no data rows"));
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "intel_cpu_advisories",
+            format!("Intel dataset at {dataset_path} contains no data rows"),
+        );
         return;
     }
 
     let header = &rows[0];
-    let family_index = match csv_index(header, "CPUID Family_Model") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID Family_Model column"); return; } };
-    let stepping_index = match csv_index(header, "Stepping") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the Stepping column"); return; } };
-    let hybrid_index = match csv_index(header, "CPUID Hybrid Identification") { Some(value) => value, None => { report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID Hybrid Identification column"); return; } };
+    let family_index = match csv_index(header, "CPUID Family_Model") {
+        Some(value) => value,
+        None => {
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "intel_cpu_advisories",
+                "Intel CSV is missing the CPUID Family_Model column",
+            );
+            return;
+        }
+    };
+    let stepping_index = match csv_index(header, "Stepping") {
+        Some(value) => value,
+        None => {
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "intel_cpu_advisories",
+                "Intel CSV is missing the Stepping column",
+            );
+            return;
+        }
+    };
+    let hybrid_index = match csv_index(header, "CPUID Hybrid Identification") {
+        Some(value) => value,
+        None => {
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "intel_cpu_advisories",
+                "Intel CSV is missing the CPUID Hybrid Identification column",
+            );
+            return;
+        }
+    };
     let name_index = csv_index(header, "Code Name(s) / Microarchitecture(s)");
     let segment_index = csv_index(header, "Segment");
     let cpuid_index = match csv_index(header, "CPUID") {
         Some(value) => value,
         None => {
-            report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", "Intel CSV is missing the CPUID signature column");
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "intel_cpu_advisories",
+                "Intel CSV is missing the CPUID signature column",
+            );
             return;
         }
     };
@@ -1687,29 +1985,80 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
 
     for identity in &identities {
         for row in rows.iter().skip(1) {
-            if row.get(family_index).map(|value| value.trim().eq_ignore_ascii_case(&identity.family_model)).unwrap_or(false) == false { continue; }
-            if row.get(stepping_index).map(|value| intel_stepping_matches(value, &identity.stepping)).unwrap_or(false) == false { continue; }
-            if row.get(cpuid_index).map(|value| intel_cpuid_matches(value, &identity.cpuid)).unwrap_or(false) == false { continue; }
+            if row
+                .get(family_index)
+                .map(|value| value.trim().eq_ignore_ascii_case(&identity.family_model))
+                .unwrap_or(false)
+                == false
+            {
+                continue;
+            }
+            if row
+                .get(stepping_index)
+                .map(|value| intel_stepping_matches(value, &identity.stepping))
+                .unwrap_or(false)
+                == false
+            {
+                continue;
+            }
+            if row
+                .get(cpuid_index)
+                .map(|value| intel_cpuid_matches(value, &identity.cpuid))
+                .unwrap_or(false)
+                == false
+            {
+                continue;
+            }
 
-            let hybrid = row.get(hybrid_index).map(|value| intel_hybrid_row_matches(value, hybrid_info)).unwrap_or(None);
-            if hybrid == Some(false) { continue; }
-            if hybrid.is_none() { hybrid_unknowns += 1; continue; }
+            let hybrid = row
+                .get(hybrid_index)
+                .map(|value| intel_hybrid_row_matches(value, hybrid_info))
+                .unwrap_or(None);
+            if hybrid == Some(false) {
+                continue;
+            }
+            if hybrid.is_none() {
+                hybrid_unknowns += 1;
+                continue;
+            }
             exact_matches += 1;
-            let name = name_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown code name");
-            let segment = segment_index.and_then(|index| row.get(index)).map(String::as_str).unwrap_or("unknown segment");
-            let mcu = row.get(mcu_index).map(String::as_str).unwrap_or("not specified");
+            let name = name_index
+                .and_then(|index| row.get(index))
+                .map(String::as_str)
+                .unwrap_or("unknown code name");
+            let segment = segment_index
+                .and_then(|index| row.get(index))
+                .map(String::as_str)
+                .unwrap_or("unknown segment");
+            let mcu = row
+                .get(mcu_index)
+                .map(String::as_str)
+                .unwrap_or("not specified");
             let mcu_comparison = if mcu.trim().is_empty() || mcu.eq_ignore_ascii_case("NA") {
                 String::from("Intel MCU reference not specified for this row")
             } else {
                 match intel_microcode_meets_reference(identity.microcode.as_deref(), mcu) {
-                    Some(true) => format!("current microcode {} meets/exceeds Intel MCU reference {mcu}", identity.microcode.as_deref().unwrap_or("unknown")),
-                    Some(false) => format!("current microcode {} is below Intel MCU reference {mcu}; review platform firmware/microcode updates", identity.microcode.as_deref().unwrap_or("unknown")),
-                    None => format!("Intel MCU reference={mcu}; current /proc/cpuinfo microcode is absent or not parseable"),
+                    Some(true) => format!(
+                        "current microcode {} meets/exceeds Intel MCU reference {mcu}",
+                        identity.microcode.as_deref().unwrap_or("unknown")
+                    ),
+                    Some(false) => format!(
+                        "current microcode {} is below Intel MCU reference {mcu}; review platform firmware/microcode updates",
+                        identity.microcode.as_deref().unwrap_or("unknown")
+                    ),
+                    None => format!(
+                        "Intel MCU reference={mcu}; current /proc/cpuinfo microcode is absent or not parseable"
+                    ),
                 }
             };
 
             if !mcu.trim().is_empty() && !mcu.eq_ignore_ascii_case("NA") {
-                let microcode_key = format!("{}:{}:{}", identity.cpuid, identity.microcode.as_deref().unwrap_or("unknown"), mcu);
+                let microcode_key = format!(
+                    "{}:{}:{}",
+                    identity.cpuid,
+                    identity.microcode.as_deref().unwrap_or("unknown"),
+                    mcu
+                );
                 if microcode_reported.insert(microcode_key) {
                     match intel_microcode_meets_reference(identity.microcode.as_deref(), mcu) {
                         Some(false) => report.suspected(
@@ -1733,17 +2082,34 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
             let advisory_start = mcu_index + 1;
             for index in advisory_start..header.len().min(row.len()) {
                 let status = row[index].trim();
-                if status.is_empty() { continue; }
+                if status.is_empty() {
+                    continue;
+                }
                 if status.eq_ignore_ascii_case("Not Affected") {
                     intel_not_affected_cells += 1;
                     continue;
                 }
                 intel_other_guidance_cells += 1;
-                let title = header.get(index).map(String::as_str).unwrap_or("Intel advisory");
-                let advisory_id = title.split(" - ").find(|part| part.trim().starts_with("CVE-")).unwrap_or(title);
+                let title = header
+                    .get(index)
+                    .map(String::as_str)
+                    .unwrap_or("Intel advisory");
+                let advisory_id = title
+                    .split(" - ")
+                    .find(|part| part.trim().starts_with("CVE-"))
+                    .unwrap_or(title);
                 relevant.push(format!("{}={}", advisory_id.trim(), status));
             }
-            let detail = if relevant.is_empty() { String::from("all populated issue cells on this Intel row say Not Affected") } else { relevant.iter().take(16).cloned().collect::<Vec<_>>().join("; ") };
+            let detail = if relevant.is_empty() {
+                String::from("all populated issue cells on this Intel row say Not Affected")
+            } else {
+                relevant
+                    .iter()
+                    .take(16)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
             if output_count < 8 {
                 report.info("kernel", "intel_cpu_advisory_row", format!("CPUID {} Family_Model={} stepping={}; {} ({segment}); {mcu_comparison}; Intel per-issue guidance: {detail}; this table guidance does not replace live kernel mitigation status", identity.cpuid, identity.family_model, identity.stepping, name));
                 output_count += 1;
@@ -1754,7 +2120,14 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
     if exact_matches > 0 {
         report.info("kernel", "intel_cpu_advisories", format!("matched {exact_matches} Intel table row(s) from {dataset_path}; processor identity was matched by Family_Model, stepping, CPUID signature and hybrid constraints where specified; across matched rows: {intel_other_guidance_cells} non-Not-Affected guidance cells and {intel_not_affected_cells} Not Affected cells; Not Affected is Intel product guidance, not a kernel runtime verdict"));
         if exact_matches > 8 {
-            report.info("kernel", "intel_cpu_advisory_rows", format!("{} additional matching row(s) were omitted from the detail output", exact_matches - 8));
+            report.info(
+                "kernel",
+                "intel_cpu_advisory_rows",
+                format!(
+                    "{} additional matching row(s) were omitted from the detail output",
+                    exact_matches - 8
+                ),
+            );
         }
     } else if hybrid_unknowns > 0 {
         report.unverified(Severity::Low, "kernel", "intel_cpu_advisories", format!("{hybrid_unknowns} row(s) matched Family_Model/Stepping/CPUID but the hybrid-core CPUID constraint could not be proven on the executing logical CPU; no not-affected conclusion is made"));
@@ -1766,7 +2139,6 @@ fn check_intel_affected_processors(summary: &CpuInfoSummary, report: &mut Report
         report.info("kernel", "intel_cpu_hybrid_scope", "CPUID hybrid identity was sampled on the logical CPU executing Rusken; on hybrid systems this sample is not a per-logical-CPU inventory, so row matching must not be interpreted as coverage of every core type");
     }
 }
-
 
 fn check_kernel_mitigations(
     config: &Option<HashMap<String, String>>,
@@ -1780,7 +2152,6 @@ fn check_kernel_mitigations(
     check_init_on_alloc(config, cmdline, report);
     check_locking_diagnostics(config, report);
 }
-
 
 /// Read lockdep/lock-stat capabilities without writing sysctls or enabling
 /// instrumentation. Existing counters are diagnostic data, not a proof that
@@ -1804,15 +2175,36 @@ fn check_locking_diagnostics(config: &Option<HashMap<String, String>>, report: &
     if config.is_some() {
         report.info("kernel", "locking_config", states.join("; "));
     } else {
-        report.unverified(Severity::Low, "kernel", "locking_config", "kernel config unavailable; lockdep build options cannot be established");
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "locking_config",
+            "kernel config unavailable; lockdep build options cannot be established",
+        );
     }
 
     // The kernel documentation describes /proc/sys/kernel/lock_stat as a
     // control for enabling instrumentation. Read it only; never write it.
     match fs::read_to_string("/proc/sys/kernel/lock_stat") {
-        Ok(value) => report.info("kernel", "lock_stat_control", format!("read-only lock_stat control state={}; Rusken did not change it", value.trim())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => report.info("kernel", "lock_stat_control", "/proc/sys/kernel/lock_stat is not exposed"),
-        Err(error) => report.unverified(Severity::Low, "kernel", "lock_stat_control", format!("could not read /proc/sys/kernel/lock_stat: {error}")),
+        Ok(value) => report.info(
+            "kernel",
+            "lock_stat_control",
+            format!(
+                "read-only lock_stat control state={}; Rusken did not change it",
+                value.trim()
+            ),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => report.info(
+            "kernel",
+            "lock_stat_control",
+            "/proc/sys/kernel/lock_stat is not exposed",
+        ),
+        Err(error) => report.unverified(
+            Severity::Low,
+            "kernel",
+            "lock_stat_control",
+            format!("could not read /proc/sys/kernel/lock_stat: {error}"),
+        ),
     }
 
     for (key, path) in [
@@ -1821,13 +2213,28 @@ fn check_locking_diagnostics(config: &Option<HashMap<String, String>>, report: &
     ] {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let sample = text.lines().take(3).map(str::trim).filter(|line| line.is_empty() == false).collect::<Vec<_>>().join(" | ");
+                let sample = text
+                    .lines()
+                    .take(3)
+                    .map(str::trim)
+                    .filter(|line| line.is_empty() == false)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
                 report.info("kernel", key, format!("read-only diagnostic data available at {path}; sample={sample}; counters do not certify locking correctness"));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                report.info("kernel", key, format!("{path} is not exposed; Rusken did not enable lock instrumentation"));
+                report.info(
+                    "kernel",
+                    key,
+                    format!("{path} is not exposed; Rusken did not enable lock instrumentation"),
+                );
             }
-            Err(error) => report.unverified(Severity::Low, "kernel", key, format!("{path} could not be read: {error}")),
+            Err(error) => report.unverified(
+                Severity::Low,
+                "kernel",
+                key,
+                format!("{path} could not be read: {error}"),
+            ),
         }
     }
 }
@@ -1876,7 +2283,6 @@ fn check_module_signing(
     }
 }
 
-
 fn check_modules_disabled(report: &mut Report) {
     let value = match read_sysctl("/proc/sys/kernel/modules_disabled") {
         Some(value) => value,
@@ -1897,7 +2303,11 @@ fn check_kallsyms(report: &mut Report) {
     let text = match fs::read_to_string("/proc/kallsyms") {
         Ok(text) => text,
         Err(error) => {
-            report.inaccessible("kernel", "kallsyms", format!("cannot read /proc/kallsyms: {error}"));
+            report.inaccessible(
+                "kernel",
+                "kallsyms",
+                format!("cannot read /proc/kallsyms: {error}"),
+            );
             return;
         }
     };
@@ -1910,21 +2320,32 @@ fn check_kallsyms(report: &mut Report) {
             None => continue,
         };
         inspected += 1;
-        if address.bytes().any(|byte| byte.is_ascii_hexdigit() && byte != b'0') {
+        if address
+            .bytes()
+            .any(|byte| byte.is_ascii_hexdigit() && byte != b'0')
+        {
             visible = true;
             break;
         }
     }
 
     if inspected == 0 {
-        report.unverified(Severity::Low, "kernel", "kallsyms", "no symbol address records were available to inspect");
+        report.unverified(
+            Severity::Low,
+            "kernel",
+            "kallsyms",
+            "no symbol address records were available to inspect",
+        );
     } else if visible {
         report.info("kernel", "kallsyms", "non-zero kernel symbol addresses are visible to this process; exposure depends on privilege, kptr_restrict, and procfs permissions");
     } else {
-        report.clean("kernel", "kallsyms", "sampled kernel symbol addresses are zeroed for this process");
+        report.clean(
+            "kernel",
+            "kallsyms",
+            "sampled kernel symbol addresses are zeroed for this process",
+        );
     }
 }
-
 
 fn check_init_on_alloc(
     config: &Option<HashMap<String, String>>,
@@ -1934,17 +2355,30 @@ fn check_init_on_alloc(
     let tokens = match cmdline {
         Some(tokens) => tokens,
         None => {
-            report.unverified(Severity::Low, "kernel", "init_on_alloc", "kernel command line is unavailable");
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "init_on_alloc",
+                "kernel command line is unavailable",
+            );
             return;
         }
     };
 
-    let command_line_value = tokens.iter().rev().find_map(|token| token.strip_prefix("init_on_alloc="));
+    let command_line_value = tokens
+        .iter()
+        .rev()
+        .find_map(|token| token.strip_prefix("init_on_alloc="));
     let enabled = match command_line_value {
         Some("1") | Some("on") => Some(true),
         Some("0") | Some("off") => Some(false),
         Some(other) => {
-            report.unverified(Severity::Low, "kernel", "init_on_alloc", format!("unrecognized init_on_alloc parameter {other}"));
+            report.unverified(
+                Severity::Low,
+                "kernel",
+                "init_on_alloc",
+                format!("unrecognized init_on_alloc parameter {other}"),
+            );
             return;
         }
         None => config_enabled(config, "CONFIG_INIT_ON_ALLOC_DEFAULT_ON"),
@@ -1957,21 +2391,23 @@ fn check_init_on_alloc(
     }
 }
 
-
 fn check_backport(context: &ScanContext, release: &str, report: &mut Report) {
     match context.distro {
         Distro::Ubuntu => {
             if let Some(abi) = ubuntu_abi(release) {
-                report.info(
-                    "kernel",
-                    "ubuntu_abi",
-                    format!("kernel ABI {abi}"),
-                );
+                report.info("kernel", "ubuntu_abi", format!("kernel ABI {abi}"));
             }
             let package = format!("linux-image-{release}");
             match debian_package_version(&package) {
-                Some(version) => report.info("kernel", "ubuntu_package", format!("{package} = {version}")),
-                None => report.unverified(Severity::Low, "kernel", "ubuntu_package", format!("installed package metadata for {package} is unavailable")),
+                Some(version) => {
+                    report.info("kernel", "ubuntu_package", format!("{package} = {version}"))
+                }
+                None => report.unverified(
+                    Severity::Low,
+                    "kernel",
+                    "ubuntu_package",
+                    format!("installed package metadata for {package} is unavailable"),
+                ),
             }
             if Path::new("/var/run/reboot-required").exists() {
                 report.info(
@@ -1984,8 +2420,15 @@ fn check_backport(context: &ScanContext, release: &str, report: &mut Report) {
         Distro::Debian => {
             let package = format!("linux-image-{release}");
             match debian_package_version(&package) {
-                Some(version) => report.info("kernel", "debian_package", format!("{package} = {version}")),
-                None => report.unverified(Severity::Low, "kernel", "debian_package", format!("installed package metadata for {package} is unavailable")),
+                Some(version) => {
+                    report.info("kernel", "debian_package", format!("{package} = {version}"))
+                }
+                None => report.unverified(
+                    Severity::Low,
+                    "kernel",
+                    "debian_package",
+                    format!("installed package metadata for {package} is unavailable"),
+                ),
             }
             if Path::new("/var/run/reboot-required").exists() {
                 report.info(
@@ -2138,12 +2581,7 @@ fn read_kernel_package_version(
         // result could accidentally validate a different, non-running kernel.
         let output = match probe::command_stdout(
             "rpm",
-            &[
-                "-q",
-                "--qf",
-                "%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n",
-                package,
-            ],
+            &["-q", "--qf", "%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n", package],
         ) {
             probe::Probe::Value(output) => output,
             probe::Probe::Absent => return probe::Probe::Absent,
@@ -2170,10 +2608,7 @@ fn pacman_owned_package(output: &str) -> Option<&str> {
     return owner_and_version.split_whitespace().next();
 }
 
-fn read_kernel_package_changelog(
-    distro: Distro,
-    package: Option<&str>,
-) -> probe::Probe<String> {
+fn read_kernel_package_changelog(distro: Distro, package: Option<&str>) -> probe::Probe<String> {
     // Fedora's shared kernel-core documentation can describe multiple
     // concurrently installed kernel builds. Do not treat a cumulative or
     // ambiguous changelog as proof for the particular kernel currently booted.
@@ -2228,11 +2663,7 @@ fn inspect_kernel_package(context: &ScanContext, release: &str) -> KernelPackage
     };
 }
 
-fn native_package_version_at_least(
-    distro: Distro,
-    installed: &str,
-    fixed: &str,
-) -> Option<bool> {
+fn native_package_version_at_least(distro: Distro, installed: &str, fixed: &str) -> Option<bool> {
     match distro {
         Distro::Ubuntu | Distro::Debian => {
             let ge = Command::new("dpkg")
@@ -2303,7 +2734,10 @@ fn changelog_mentions_cve_for_installed_package(
         Some(value) => value,
         None => return false,
     };
-    let header_version = match header.split_once('(').and_then(|(_, rest)| rest.split_once(')')) {
+    let header_version = match header
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+    {
         Some((value, _)) => value.trim(),
         None => return false,
     };
@@ -2319,9 +2753,11 @@ fn changelog_mentions_cve_for_installed_package(
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains(&cve_id.to_ascii_lowercase())
-            && ["fix", "patch", "security", "resolve", "address", "mitigat", "backport", "close"]
-                .iter()
-                .any(|keyword| lower.contains(keyword))
+            && [
+                "fix", "patch", "security", "resolve", "address", "mitigat", "backport", "close",
+            ]
+            .iter()
+            .any(|keyword| lower.contains(keyword))
         {
             saw_cve_fix = true;
             break;
@@ -2345,7 +2781,10 @@ fn resolve_kernel_patch_state(
         "linux-kernel",
         cve_id,
     ) {
-        probe::Probe::Value(value) if value.eq_ignore_ascii_case("not-affected") || value.eq_ignore_ascii_case("not affected") => {
+        probe::Probe::Value(value)
+            if value.eq_ignore_ascii_case("not-affected")
+                || value.eq_ignore_ascii_case("not affected") =>
+        {
             return (
                 PatchState::NotAffected,
                 format!("local vendor advisory marks {cve_id} as not affected for this release"),
@@ -2366,16 +2805,13 @@ fn resolve_kernel_patch_state(
             ) {
                 return (
                     PatchState::NotAffected,
-                    format!("built-in vendor advisory marks {cve_id} not affected for release {release}"),
+                    format!(
+                        "built-in vendor advisory marks {cve_id} not affected for release {release}"
+                    ),
                 );
             }
-            cvedb::builtin_advisory_for_release(
-                context.distro,
-                release,
-                "linux-kernel",
-                cve_id,
-            )
-            .map(|value| value.to_string())
+            cvedb::builtin_advisory_for_release(context.distro, release, "linux-kernel", cve_id)
+                .map(|value| value.to_string())
         }
         probe::Probe::Denied => {
             return (
@@ -2397,7 +2833,9 @@ fn resolve_kernel_patch_state(
             None => {
                 return (
                     PatchState::Unknown,
-                    format!("advisory fixed version {fixed} is known, but the running kernel package version could not be read"),
+                    format!(
+                        "advisory fixed version {fixed} is known, but the running kernel package version could not be read"
+                    ),
                 );
             }
         };
@@ -2422,10 +2860,17 @@ fn resolve_kernel_patch_state(
                 );
             }
             None => {
-                if changelog_mentions_cve_for_installed_package(context.distro, &package.changelog, package.package_version.as_deref(), cve_id) {
+                if changelog_mentions_cve_for_installed_package(
+                    context.distro,
+                    &package.changelog,
+                    package.package_version.as_deref(),
+                    cve_id,
+                ) {
                     return (
                         PatchState::Patched,
-                        format!("installed kernel package changelog references {cve_id}; native version comparator was unavailable"),
+                        format!(
+                            "installed kernel package changelog references {cve_id}; native version comparator was unavailable"
+                        ),
                     );
                 }
                 return (
@@ -2439,12 +2884,20 @@ fn resolve_kernel_patch_state(
         }
     }
 
-    if changelog_mentions_cve_for_installed_package(context.distro, &package.changelog, package.package_version.as_deref(), cve_id) {
+    if changelog_mentions_cve_for_installed_package(
+        context.distro,
+        &package.changelog,
+        package.package_version.as_deref(),
+        cve_id,
+    ) {
         return (
             PatchState::Patched,
             format!(
                 "installed kernel package {} changelog references {cve_id}",
-                package.package_name.as_deref().unwrap_or("(package name unknown)")
+                package
+                    .package_name
+                    .as_deref()
+                    .unwrap_or("(package name unknown)")
             ),
         );
     }
@@ -2509,7 +2962,8 @@ fn check_cves(
         candidates += 1;
 
         let mut reachability = Reachability::Unknown;
-        let mut reason = String::from("no CVE-specific runtime exposure evidence has been established");
+        let mut reason =
+            String::from("no CVE-specific runtime exposure evidence has been established");
 
         if let Some(key) = cve.config {
             match config_enabled(config, key) {
@@ -2519,10 +2973,14 @@ fn check_cves(
                 }
                 None => {
                     reachability = Reachability::Unknown;
-                    reason = format!("{key} state is unknown because the running kernel config is unavailable");
+                    reason = format!(
+                        "{key} state is unknown because the running kernel config is unavailable"
+                    );
                 }
                 Some(true) => {
-                    reason = format!("{key} is compiled in; compilation alone does not establish runtime reachability");
+                    reason = format!(
+                        "{key} is compiled in; compilation alone does not establish runtime reachability"
+                    );
                 }
             }
         }
@@ -2547,10 +3005,13 @@ fn check_cves(
                     }
                     None => {
                         reachability = Reachability::Unknown;
-                        reason = format!("{reason}; {module_name} built-in/loaded state is unknown");
+                        reason =
+                            format!("{reason}; {module_name} built-in/loaded state is unknown");
                     }
                     Some(true) => {
-                        reason = format!("{reason}; {module_name} is built-in or currently loaded, but this does not by itself establish CVE-specific reachability");
+                        reason = format!(
+                            "{reason}; {module_name} is built-in or currently loaded, but this does not by itself establish CVE-specific reachability"
+                        );
                     }
                 }
             }
@@ -2573,8 +3034,7 @@ fn check_cves(
             }
         }
 
-        let (patch_state, patch_reason) =
-            resolve_kernel_patch_state(context, cve.id, &package);
+        let (patch_state, patch_reason) = resolve_kernel_patch_state(context, cve.id, &package);
         let poc = validation::poc_for_gate(cve.gate);
         let verdict = match cvedb::emit_kernel_cve_with_package(
             context,
@@ -2628,7 +3088,6 @@ fn check_cves(
     );
 }
 
-
 fn check_selftests(config: &Option<HashMap<String, String>>, report: &mut Report) {
     match config_enabled(config, "CONFIG_KUNIT") {
         Some(true) => report.info("kernel", "kunit", "CONFIG_KUNIT is enabled in the available kernel build config; this does not prove KUnit tests were built or executed"),
@@ -2643,7 +3102,11 @@ fn check_selftests(config: &Option<HashMap<String, String>>, report: &mut Report
         "/usr/src/linux/tools/testing/selftests",
         "/sys/kernel/debug/kunit",
     ];
-    let found: Vec<&str> = candidates.iter().copied().filter(|candidate| Path::new(candidate).is_dir()).collect();
+    let found: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|candidate| Path::new(candidate).is_dir())
+        .collect();
     if found.is_empty() {
         report.info("kernel", "selftests", "no standard KUnit/kselftest artefact directory was found; Rusken only checks availability and never runs kernel tests automatically");
     } else {
@@ -2671,7 +3134,6 @@ fn load_kernel_config(release: &str) -> Option<HashMap<String, String>> {
     // process. Without a decompressor dependency, leave this source unknown.
     return None;
 }
-
 
 fn parse_kernel_config(text: &str) -> HashMap<String, String> {
     let mut config: HashMap<String, String> = HashMap::new();
@@ -2706,25 +3168,17 @@ fn parse_kernel_config(text: &str) -> HashMap<String, String> {
     return config;
 }
 
-
-fn config_value<'a>(
-    config: &'a Option<HashMap<String, String>>,
-    key: &str,
-) -> Option<&'a str> {
+fn config_value<'a>(config: &'a Option<HashMap<String, String>>, key: &str) -> Option<&'a str> {
     return config.as_ref()?.get(key).map(String::as_str);
 }
 
-fn config_enabled(
-    config: &Option<HashMap<String, String>>,
-    key: &str,
-) -> Option<bool> {
+fn config_enabled(config: &Option<HashMap<String, String>>, key: &str) -> Option<bool> {
     match config_value(config, key)? {
         "y" | "m" => Some(true),
         "n" => Some(false),
         _ => None,
     }
 }
-
 
 fn loaded_modules() -> Option<Vec<String>> {
     let text = fs::read_to_string("/proc/modules").ok()?;
@@ -2773,7 +3227,6 @@ fn unprivileged_userns_enabled() -> Option<bool> {
     }
 }
 
-
 fn ubuntu_abi(release: &str) -> Option<u32> {
     let mut parts = release.split('-');
     let _kernel = parts.next()?;
@@ -2794,7 +3247,9 @@ fn parse_dpkg_status_version(text: &str, package: &str) -> Option<String> {
     for line in text.lines().chain(std::iter::once("")) {
         if line.is_empty() {
             if current_package == Some(package)
-                && current_status.map(is_dpkg_installed_status).unwrap_or(false)
+                && current_status
+                    .map(is_dpkg_installed_status)
+                    .unwrap_or(false)
             {
                 return current_version;
             }
@@ -2820,7 +3275,6 @@ fn is_dpkg_installed_status(status: &str) -> bool {
     let fields: Vec<&str> = status.split_whitespace().collect();
     fields.len() == 3 && fields[1] == "ok" && fields[2] == "installed"
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2873,12 +3327,13 @@ mod tests {
     #[test]
     fn pacman_owner_parser_extracts_the_release_specific_kernel_package() {
         assert_eq!(
-            pacman_owned_package("/usr/lib/modules/6.12.1-arch1-1/pkgbase is owned by linux 6.12.1.arch1-1"),
+            pacman_owned_package(
+                "/usr/lib/modules/6.12.1-arch1-1/pkgbase is owned by linux 6.12.1.arch1-1"
+            ),
             Some("linux")
         );
         assert_eq!(pacman_owned_package("No package owns this file"), None);
     }
-
 
     #[test]
     fn intel_stepping_and_cpuid_match_comma_separated_values() {
@@ -2889,18 +3344,39 @@ mod tests {
 
     #[test]
     fn intel_microcode_reference_uses_hex_revisions() {
-        assert_eq!(intel_microcode_meets_reference(Some("0x0000003e"), "0x3e"), Some(true));
-        assert_eq!(intel_microcode_meets_reference(Some("0x3d"), "0x3e"), Some(false));
+        assert_eq!(
+            intel_microcode_meets_reference(Some("0x0000003e"), "0x3e"),
+            Some(true)
+        );
+        assert_eq!(
+            intel_microcode_meets_reference(Some("0x3d"), "0x3e"),
+            Some(false)
+        );
         assert_eq!(intel_microcode_meets_reference(None, "0x3e"), None);
         // Intel's CSV can represent hexadecimal revisions without a 0x prefix.
-        assert_eq!(intel_microcode_meets_reference(Some("0x24000026"), "24000026"), Some(true));
+        assert_eq!(
+            intel_microcode_meets_reference(Some("0x24000026"), "24000026"),
+            Some(true)
+        );
     }
 
     #[test]
     fn intel_hybrid_matching_accepts_whitespace_and_multiple_core_types() {
-        let info = IntelHybridInfo { hybrid_id: Some(0), core_type: Some(0x40) };
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15] = 0 - CPUID.0x1A.EAX[31:24] = 20, 40", info), Some(true));
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15] =0 CPUID.0x1A.EAX[31:24] = 40", info), Some(true));
+        let info = IntelHybridInfo {
+            hybrid_id: Some(0),
+            core_type: Some(0x40),
+        };
+        assert_eq!(
+            intel_hybrid_row_matches(
+                "CPUID.0x7.EDX[15] = 0 - CPUID.0x1A.EAX[31:24] = 20, 40",
+                info
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15] =0 CPUID.0x1A.EAX[31:24] = 40", info),
+            Some(true)
+        );
     }
 
     #[test]
@@ -2909,25 +3385,48 @@ mod tests {
         assert_eq!(intel_cpuid_signature(6, 63, 2), Some(String::from("306F2")));
         // Intel's published Alder Lake table example: family 06, model 97h,
         // stepping 2 has signature 90672.
-        assert_eq!(intel_cpuid_signature(6, 151, 2), Some(String::from("90672")));
+        assert_eq!(
+            intel_cpuid_signature(6, 151, 2),
+            Some(String::from("90672"))
+        );
         assert_eq!(intel_stepping_key("11"), Some(String::from("B")));
     }
 
     #[test]
     fn intel_csv_parser_preserves_quoted_commas_and_embedded_newlines() {
-        let rows = parse_csv_records("Family,Name,Mitigation\n06_97H,\"Alder Lake, Desktop\nMobile\",MCU\n");
+        let rows = parse_csv_records(
+            "Family,Name,Mitigation\n06_97H,\"Alder Lake, Desktop\nMobile\",MCU\n",
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1][1], "Alder Lake, Desktop\nMobile");
     }
 
     #[test]
     fn intel_hybrid_rows_require_the_requested_cpuid_bits() {
-        let info = IntelHybridInfo { hybrid_id: Some(1), core_type: Some(0x40) };
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1", info), Some(true));
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0,1", info), Some(true));
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0", info), Some(false));
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=40", info), Some(true));
-        assert_eq!(intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=20", info), Some(false));
+        let info = IntelHybridInfo {
+            hybrid_id: Some(1),
+            core_type: Some(0x40),
+        };
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1", info),
+            Some(true)
+        );
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0,1", info),
+            Some(true)
+        );
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15]=0", info),
+            Some(false)
+        );
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=40", info),
+            Some(true)
+        );
+        assert_eq!(
+            intel_hybrid_row_matches("CPUID.0x7.EDX[15]=1 - CPUID.0x1A.EAX[31:24]=20", info),
+            Some(false)
+        );
     }
 
     #[test]
@@ -2983,19 +3482,11 @@ mod tests {
     fn debian_kernel_package_comparison_uses_dpkg_semantics() {
         if Command::new("dpkg").arg("--version").output().is_ok() {
             assert_eq!(
-                native_package_version_at_least(
-                    Distro::Debian,
-                    "6.8.0-56.57",
-                    "6.8.0-56.56"
-                ),
+                native_package_version_at_least(Distro::Debian, "6.8.0-56.57", "6.8.0-56.56"),
                 Some(true)
             );
             assert_eq!(
-                native_package_version_at_least(
-                    Distro::Ubuntu,
-                    "6.8.0-56.56",
-                    "6.8.0-56.57"
-                ),
+                native_package_version_at_least(Distro::Ubuntu, "6.8.0-56.56", "6.8.0-56.57"),
                 Some(false)
             );
         }
@@ -3025,12 +3516,17 @@ mod tests {
     #[test]
     fn kernel_cmdline_parser_respects_quotes_and_escapes() {
         let tokens = parse_kernel_cmdline("root=/dev/sda1 foo=\"a b\" single='c d' escaped=a\\ b");
-        assert_eq!(tokens, vec!["root=/dev/sda1", "foo=a b", "single=c d", "escaped=a b"]);
+        assert_eq!(
+            tokens,
+            vec!["root=/dev/sda1", "foo=a b", "single=c d", "escaped=a b"]
+        );
     }
 
     #[test]
     fn last_parameter_value_uses_last_occurrence() {
-        let tokens = parse_kernel_cmdline("mitigations=off mitigations=auto init_on_alloc=0 init_on_alloc=1");
+        let tokens = parse_kernel_cmdline(
+            "mitigations=off mitigations=auto init_on_alloc=0 init_on_alloc=1",
+        );
         assert_eq!(last_parameter_value(&tokens, "mitigations"), Some("auto"));
         assert_eq!(last_parameter_value(&tokens, "init_on_alloc"), Some("1"));
     }
@@ -3059,15 +3555,23 @@ mod tests {
     #[test]
     fn dpkg_status_parser_selects_installed_package() {
         let status = "Package: sample\nStatus: install ok installed\nVersion: 1:2.3-4\n\nPackage: other\nStatus: deinstall ok config-files\nVersion: 9.9\n";
-        assert_eq!(parse_dpkg_status_version(status, "sample"), Some(String::from("1:2.3-4")));
+        assert_eq!(
+            parse_dpkg_status_version(status, "sample"),
+            Some(String::from("1:2.3-4"))
+        );
         assert_eq!(parse_dpkg_status_version(status, "other"), None);
         let held = "Package: held-sample\nStatus: hold ok installed\nVersion: 3.4-1\n";
-        assert_eq!(parse_dpkg_status_version(held, "held-sample"), Some(String::from("3.4-1")));
+        assert_eq!(
+            parse_dpkg_status_version(held, "held-sample"),
+            Some(String::from("3.4-1"))
+        );
     }
 
     #[test]
     fn kernel_config_records_not_set_are_false_and_missing_is_unknown() {
-        let config = Some(parse_kernel_config("# CONFIG_FOO is not set\nCONFIG_BAR=m\n"));
+        let config = Some(parse_kernel_config(
+            "# CONFIG_FOO is not set\nCONFIG_BAR=m\n",
+        ));
         assert_eq!(config_enabled(&config, "CONFIG_FOO"), Some(false));
         assert_eq!(config_enabled(&config, "CONFIG_BAR"), Some(true));
         assert_eq!(config_enabled(&config, "CONFIG_BAZ"), None);
@@ -3080,5 +3584,4 @@ mod tests {
         run(&context, &mut report);
         assert!(!report.is_empty());
     }
-
 }

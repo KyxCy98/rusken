@@ -81,7 +81,6 @@ impl ScanContext {
             in_container,
         };
     }
-
 }
 
 /// Run the selected checks against a shared context.

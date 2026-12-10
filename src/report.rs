@@ -34,7 +34,6 @@ impl Severity {
             Severity::Critical => "\x1b[35m",
         }
     }
-
 }
 
 /// Confidence describes how strongly the available evidence supports the
@@ -179,7 +178,9 @@ impl Report {
                 errors.push(format!("result {position}: title is empty"));
             }
             if finding.id != make_id(finding.category, &finding.title) {
-                errors.push(format!("result {position}: stable identifier does not match category/title"));
+                errors.push(format!(
+                    "result {position}: stable identifier does not match category/title"
+                ));
             }
 
             match finding.outcome {

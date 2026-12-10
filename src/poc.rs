@@ -74,10 +74,9 @@ pub fn userns() -> PocOutcome {
         Ok(output) => output,
         Err(error) => {
             return match error.kind() {
-                ErrorKind::NotFound => PocOutcome::new(
-                    PocState::Unavailable,
-                    "unshare utility is not installed",
-                ),
+                ErrorKind::NotFound => {
+                    PocOutcome::new(PocState::Unavailable, "unshare utility is not installed")
+                }
                 ErrorKind::PermissionDenied => PocOutcome::new(
                     PocState::Unavailable,
                     "executing unshare was denied before the namespace operation could be tested",
@@ -117,10 +116,7 @@ pub fn userns() -> PocOutcome {
 pub fn device_read(path: &str) -> PocOutcome {
     match OpenOptions::new().read(true).open(path) {
         Ok(_handle) => {
-            return PocOutcome::new(
-                PocState::Reachable,
-                format!("{path} opened read-only"),
-            );
+            return PocOutcome::new(PocState::Reachable, format!("{path} opened read-only"));
         }
         Err(error) => {
             return match error.kind() {

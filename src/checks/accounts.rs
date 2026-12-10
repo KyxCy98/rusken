@@ -66,16 +66,7 @@ const NOLOGIN_SHELLS: &[&str] = &[
 ];
 
 const PRIVILEGED_GROUPS: &[&str] = &[
-    "root",
-    "sudo",
-    "wheel",
-    "admin",
-    "adm",
-    "docker",
-    "lxd",
-    "libvirt",
-    "kvm",
-    "disk",
+    "root", "sudo", "wheel", "admin", "adm", "docker", "lxd", "libvirt", "kvm", "disk",
 ];
 
 pub fn run(context: &ScanContext, report: &mut Report) {
@@ -155,10 +146,16 @@ fn check_shadow_cves(context: &ScanContext, report: &mut Report) {
     // comparison because it retains the epoch and the full revision. The
     // binary banner is only a fallback when no package database is readable.
     let mut candidates: Vec<(&'static str, probe::Probe<String>)> = Vec::new();
-    candidates.push(("package shadow-utils", probe::package_version("shadow-utils")));
+    candidates.push((
+        "package shadow-utils",
+        probe::package_version("shadow-utils"),
+    ));
     candidates.push(("package passwd", probe::package_version("passwd")));
     candidates.push(("package shadow", probe::package_version("shadow")));
-    candidates.push(("passwd --version", probe::binary_version("passwd", &["--version"])));
+    candidates.push((
+        "passwd --version",
+        probe::binary_version("passwd", &["--version"]),
+    ));
 
     let mut version_text: Option<String> = None;
     let mut source = String::new();
@@ -248,7 +245,10 @@ fn check_shadow_cves(context: &ScanContext, report: &mut Report) {
         )
         .with_reachability(reachability, reachability_reason.clone())
         .with_patch(patch, patch_reason)
-        .with_package(package_version.clone(), format!("{source} reports {version_text}"))
+        .with_package(
+            package_version.clone(),
+            format!("{source} reports {version_text}"),
+        )
         .with_context(context);
 
         validation::emit_cve(
@@ -474,11 +474,7 @@ fn check_uid_zero(passwd: &[PasswdEntry], report: &mut Report) {
     }
 }
 
-fn check_duplicates(
-    passwd: &[PasswdEntry],
-    groups: &[GroupEntry],
-    report: &mut Report,
-) {
+fn check_duplicates(passwd: &[PasswdEntry], groups: &[GroupEntry], report: &mut Report) {
     let mut by_name: HashMap<&str, usize> = HashMap::new();
     for entry in passwd {
         *by_name.entry(&entry.name).or_insert(0) += 1;
@@ -528,11 +524,7 @@ fn check_duplicates(
     }
 }
 
-fn check_orphans(
-    passwd: &[PasswdEntry],
-    shadow: &[ShadowEntry],
-    report: &mut Report,
-) {
+fn check_orphans(passwd: &[PasswdEntry], shadow: &[ShadowEntry], report: &mut Report) {
     if shadow.is_empty() {
         return;
     }
@@ -758,7 +750,11 @@ fn check_account_aging(shadow: &[ShadowEntry], report: &mut Report) {
         report.info(
             "accounts",
             "aging_expired",
-            format!("{} accounts are expired: {}", expired.len(), expired.join(",")),
+            format!(
+                "{} accounts are expired: {}",
+                expired.len(),
+                expired.join(",")
+            ),
         );
     }
 
@@ -897,21 +893,11 @@ fn check_home_directories(passwd: &[PasswdEntry], report: &mut Report) {
     }
 
     for item in &missing {
-        report.suspected(
-            Severity::Medium,
-            "accounts",
-            "home_missing",
-            item.clone(),
-        );
+        report.suspected(Severity::Medium, "accounts", "home_missing", item.clone());
     }
 
     for item in &wrong_owner {
-        report.suspected(
-            Severity::Medium,
-            "accounts",
-            "home_owner",
-            item.clone(),
-        );
+        report.suspected(Severity::Medium, "accounts", "home_owner", item.clone());
     }
 
     if missing.is_empty() && wrong_owner.is_empty() {
@@ -1053,12 +1039,7 @@ fn check_password_policy(report: &mut Report) {
             report.clean("accounts", "PASS_MAX_DAYS", format!("{value}"));
         }
         None => {
-            report.suspected(
-                Severity::Medium,
-                "accounts",
-                "PASS_MAX_DAYS",
-                "not set",
-            );
+            report.suspected(Severity::Medium, "accounts", "PASS_MAX_DAYS", "not set");
         }
     }
 
@@ -1090,11 +1071,7 @@ fn check_password_policy(report: &mut Report) {
                 "0; no warning is issued",
             );
         } else {
-            report.clean(
-                "accounts",
-                "PASS_WARN_AGE",
-                format!("{value} days"),
-            );
+            report.clean("accounts", "PASS_WARN_AGE", format!("{value} days"));
         }
     }
 
@@ -1360,11 +1337,7 @@ fn check_lockout_policy(report: &mut Report) {
     }
 
     if let Some(value) = unlock {
-        report.info(
-            "accounts",
-            "faillock unlock_time",
-            format!("{value}s"),
-        );
+        report.info("accounts", "faillock unlock_time", format!("{value}s"));
     }
 }
 
@@ -1427,7 +1400,11 @@ fn check_backup_files(report: &mut Report) {
         let owner_clean = file_owner_trusted(uid, gid, secret, shadow_group);
 
         if world_writable == false && mode_clean && owner_clean {
-            report.clean("accounts", path, format!("mode {mode:o} uid {uid} gid {gid}"));
+            report.clean(
+                "accounts",
+                path,
+                format!("mode {mode:o} uid {uid} gid {gid}"),
+            );
             continue;
         }
 
@@ -1482,12 +1459,7 @@ fn check_ssh_keys(report: &mut Report) {
     }
 
     for item in &bad {
-        report.confirmed(
-            Severity::High,
-            "accounts",
-            "ssh_key_perm",
-            item.clone(),
-        );
+        report.confirmed(Severity::High, "accounts", "ssh_key_perm", item.clone());
     }
 
     if bad.is_empty() && found > 0 {

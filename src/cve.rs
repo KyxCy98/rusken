@@ -150,14 +150,19 @@ impl PackageVersion {
         if trimmed.is_empty() {
             return None;
         }
-        if trimmed.chars().any(|character| character.is_control() || character.is_whitespace()) {
+        if trimmed
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        {
             return None;
         }
 
         let (epoch, remainder) = match trimmed.find(':') {
             Some(position) => {
                 let prefix = &trimmed[..position];
-                if prefix.is_empty() || prefix.chars().all(|character| character.is_ascii_digit()) == false {
+                if prefix.is_empty()
+                    || prefix.chars().all(|character| character.is_ascii_digit()) == false
+                {
                     return None;
                 }
                 let epoch = match prefix.parse::<u64>() {
@@ -286,16 +291,18 @@ fn verrevcmp(left: &[u8], right: &[u8]) -> Ordering {
         while (left_index < left.len() && left[left_index].is_ascii_digit() == false)
             || (right_index < right.len() && right[right_index].is_ascii_digit() == false)
         {
-            let left_order = if left_index < left.len() && left[left_index].is_ascii_digit() == false {
-                dpkg_order(left[left_index])
-            } else {
-                0
-            };
-            let right_order = if right_index < right.len() && right[right_index].is_ascii_digit() == false {
-                dpkg_order(right[right_index])
-            } else {
-                0
-            };
+            let left_order =
+                if left_index < left.len() && left[left_index].is_ascii_digit() == false {
+                    dpkg_order(left[left_index])
+                } else {
+                    0
+                };
+            let right_order =
+                if right_index < right.len() && right[right_index].is_ascii_digit() == false {
+                    dpkg_order(right[right_index])
+                } else {
+                    0
+                };
 
             if left_order != right_order {
                 return left_order.cmp(&right_order);
@@ -694,10 +701,7 @@ mod tests {
 
     #[test]
     fn overflowing_epoch_and_components_are_rejected() {
-        assert_eq!(
-            PackageVersion::parse("18446744073709551616:1.0-1"),
-            None
-        );
+        assert_eq!(PackageVersion::parse("18446744073709551616:1.0-1"), None);
         assert_eq!(Version::parse("1.4294967296.0"), None);
     }
 

@@ -5,7 +5,7 @@
 //! version number, so `KernelCve` supports branch-specific fixed ranges.
 //! Distribution package advisories remain authoritative for vendor builds.
 
-use crate::cve::{range, CveRecord, PackageVersion, Version, VersionRange};
+use crate::cve::{CveRecord, PackageVersion, Version, VersionRange, range};
 use crate::engine::{Distro, ScanContext};
 use crate::poc::PocOutcome;
 use crate::report::{Report, Severity};
@@ -95,7 +95,12 @@ impl KernelCve {
 }
 
 const CVE_2022_0847_BRANCHES: &[KernelBranchFix] = &[
-    branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 102, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 0, 0),
+        Version::new(5, 10, 102, 0),
+    ),
     branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 25, 0)),
     branch_fix(5, 16, Version::new(5, 16, 0, 0), Version::new(5, 16, 11, 0)),
 ];
@@ -103,8 +108,18 @@ const CVE_2022_0847_BRANCHES: &[KernelBranchFix] = &[
 const CVE_2021_22555_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(4, 4, Version::new(4, 4, 0, 0), Version::new(4, 4, 267, 0)),
     branch_fix(4, 9, Version::new(4, 9, 0, 0), Version::new(4, 9, 267, 0)),
-    branch_fix(4, 14, Version::new(4, 14, 0, 0), Version::new(4, 14, 231, 0)),
-    branch_fix(4, 19, Version::new(4, 19, 0, 0), Version::new(4, 19, 188, 0)),
+    branch_fix(
+        4,
+        14,
+        Version::new(4, 14, 0, 0),
+        Version::new(4, 14, 231, 0),
+    ),
+    branch_fix(
+        4,
+        19,
+        Version::new(4, 19, 0, 0),
+        Version::new(4, 19, 188, 0),
+    ),
     branch_fix(5, 4, Version::new(5, 4, 0, 0), Version::new(5, 4, 113, 0)),
     branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 31, 0)),
     branch_fix(5, 11, Version::new(5, 11, 0, 0), Version::new(5, 11, 15, 0)),
@@ -112,8 +127,18 @@ const CVE_2021_22555_BRANCHES: &[KernelBranchFix] = &[
 
 const CVE_2021_33909_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(4, 9, Version::new(4, 9, 0, 0), Version::new(4, 9, 272, 0)),
-    branch_fix(4, 14, Version::new(4, 14, 0, 0), Version::new(4, 14, 240, 0)),
-    branch_fix(4, 19, Version::new(4, 19, 0, 0), Version::new(4, 19, 194, 0)),
+    branch_fix(
+        4,
+        14,
+        Version::new(4, 14, 0, 0),
+        Version::new(4, 14, 240, 0),
+    ),
+    branch_fix(
+        4,
+        19,
+        Version::new(4, 19, 0, 0),
+        Version::new(4, 19, 194, 0),
+    ),
     branch_fix(5, 4, Version::new(5, 4, 0, 0), Version::new(5, 4, 134, 0)),
     branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 46, 0)),
 ];
@@ -133,8 +158,18 @@ const CVE_2021_3490_BRANCHES: &[KernelBranchFix] = &[
 
 const CVE_2022_0492_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(4, 9, Version::new(4, 9, 0, 0), Version::new(4, 9, 301, 0)),
-    branch_fix(4, 14, Version::new(4, 14, 0, 0), Version::new(4, 14, 266, 0)),
-    branch_fix(4, 19, Version::new(4, 19, 0, 0), Version::new(4, 19, 229, 0)),
+    branch_fix(
+        4,
+        14,
+        Version::new(4, 14, 0, 0),
+        Version::new(4, 14, 266, 0),
+    ),
+    branch_fix(
+        4,
+        19,
+        Version::new(4, 19, 0, 0),
+        Version::new(4, 19, 229, 0),
+    ),
     branch_fix(5, 4, Version::new(5, 4, 0, 0), Version::new(5, 4, 177, 0)),
     branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 97, 0)),
     branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 20, 0)),
@@ -142,7 +177,12 @@ const CVE_2022_0492_BRANCHES: &[KernelBranchFix] = &[
 ];
 
 const CVE_2022_0995_BRANCHES: &[KernelBranchFix] = &[
-    branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 106, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 0, 0),
+        Version::new(5, 10, 106, 0),
+    ),
     branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 29, 0)),
     branch_fix(5, 16, Version::new(5, 16, 0, 0), Version::new(5, 16, 18, 0)),
 ];
@@ -154,13 +194,26 @@ const CVE_2023_0386_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(6, 2, Version::new(6, 2, 0, 0), Version::new(6, 2, 0, 0)),
 ];
 
-const CVE_2024_0582_BRANCHES: &[KernelBranchFix] = &[
-    branch_fix(6, 6, Version::new(6, 6, 0, 0), Version::new(6, 6, 5, 0)),
-];
+const CVE_2024_0582_BRANCHES: &[KernelBranchFix] = &[branch_fix(
+    6,
+    6,
+    Version::new(6, 6, 0, 0),
+    Version::new(6, 6, 5, 0),
+)];
 
 const CVE_2024_1086_BRANCHES: &[KernelBranchFix] = &[
-    branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 209, 0)),
-    branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 149, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 0, 0),
+        Version::new(5, 10, 209, 0),
+    ),
+    branch_fix(
+        5,
+        15,
+        Version::new(5, 15, 0, 0),
+        Version::new(5, 15, 149, 0),
+    ),
     branch_fix(6, 1, Version::new(6, 1, 0, 0), Version::new(6, 1, 76, 0)),
     branch_fix(6, 6, Version::new(6, 6, 0, 0), Version::new(6, 6, 15, 0)),
     branch_fix(6, 7, Version::new(6, 7, 0, 0), Version::new(6, 7, 3, 0)),
@@ -172,16 +225,36 @@ const CVE_2024_26581_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(6, 3, Version::new(6, 3, 0, 0), Version::new(6, 3, 0, 0)),
     branch_fix(6, 4, Version::new(6, 4, 8, 0), Version::new(6, 5, 0, 0)),
     branch_fix(5, 4, Version::new(5, 4, 262, 0), Version::new(5, 4, 269, 0)),
-    branch_fix(5, 10, Version::new(5, 10, 190, 0), Version::new(5, 10, 210, 0)),
-    branch_fix(5, 15, Version::new(5, 15, 124, 0), Version::new(5, 15, 149, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 190, 0),
+        Version::new(5, 10, 210, 0),
+    ),
+    branch_fix(
+        5,
+        15,
+        Version::new(5, 15, 124, 0),
+        Version::new(5, 15, 149, 0),
+    ),
     branch_fix(6, 1, Version::new(6, 1, 43, 0), Version::new(6, 1, 78, 0)),
     branch_fix(6, 6, Version::new(6, 6, 0, 0), Version::new(6, 6, 17, 0)),
     branch_fix(6, 7, Version::new(6, 7, 0, 0), Version::new(6, 7, 5, 0)),
 ];
 
 const CVE_2025_21756_BRANCHES: &[KernelBranchFix] = &[
-    branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 235, 0)),
-    branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 179, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 0, 0),
+        Version::new(5, 10, 235, 0),
+    ),
+    branch_fix(
+        5,
+        15,
+        Version::new(5, 15, 0, 0),
+        Version::new(5, 15, 179, 0),
+    ),
     branch_fix(6, 1, Version::new(6, 1, 0, 0), Version::new(6, 1, 131, 0)),
     branch_fix(6, 6, Version::new(6, 6, 0, 0), Version::new(6, 6, 79, 0)),
     branch_fix(6, 12, Version::new(6, 12, 0, 0), Version::new(6, 12, 16, 0)),
@@ -193,8 +266,18 @@ const CVE_2026_46333_BRANCHES: &[KernelBranchFix] = &[
     branch_fix(4, 4, Version::new(4, 4, 40, 0), Version::new(4, 5, 0, 0)),
     branch_fix(4, 8, Version::new(4, 8, 16, 0), Version::new(4, 9, 0, 0)),
     branch_fix(4, 9, Version::new(4, 9, 1, 0), Version::new(4, 10, 0, 0)),
-    branch_fix(5, 10, Version::new(5, 10, 0, 0), Version::new(5, 10, 256, 0)),
-    branch_fix(5, 15, Version::new(5, 15, 0, 0), Version::new(5, 15, 207, 0)),
+    branch_fix(
+        5,
+        10,
+        Version::new(5, 10, 0, 0),
+        Version::new(5, 10, 256, 0),
+    ),
+    branch_fix(
+        5,
+        15,
+        Version::new(5, 15, 0, 0),
+        Version::new(5, 15, 207, 0),
+    ),
     branch_fix(6, 1, Version::new(6, 1, 0, 0), Version::new(6, 1, 173, 0)),
     branch_fix(6, 6, Version::new(6, 6, 0, 0), Version::new(6, 6, 139, 0)),
     branch_fix(6, 12, Version::new(6, 12, 0, 0), Version::new(6, 12, 89, 0)),
@@ -650,7 +733,10 @@ pub const POLKIT_CVES: &[CveRecord<'static>] = &[
         description: "polkitd D-Bus authentication bypass privilege escalation",
         // Upstream fixed this issue in polkit 0.119; keep the upper bound
         // exclusive so 0.119 is not marked as affected.
-        ranges: &[range(Version::new(0, 113, 0, 0), Version::new(0, 119, 0, 0))],
+        ranges: &[range(
+            Version::new(0, 113, 0, 0),
+            Version::new(0, 119, 0, 0),
+        )],
         reference: "https://nvd.nist.gov/vuln/detail/CVE-2021-3560",
     },
 ];
@@ -1054,12 +1140,15 @@ pub fn builtin_advisory_for_release(
     component: &str,
     cve: &str,
 ) -> Option<&'static str> {
-    ADVISORIES.iter().find(|advisory| {
-        advisory.distro == distro
-            && advisory.release.eq_ignore_ascii_case(release)
-            && advisory.component.eq_ignore_ascii_case(component)
-            && advisory.cve.eq_ignore_ascii_case(cve)
-    }).map(|advisory| advisory.fixed)
+    ADVISORIES
+        .iter()
+        .find(|advisory| {
+            advisory.distro == distro
+                && advisory.release.eq_ignore_ascii_case(release)
+                && advisory.component.eq_ignore_ascii_case(component)
+                && advisory.cve.eq_ignore_ascii_case(cve)
+        })
+        .map(|advisory| advisory.fixed)
 }
 
 /// Compatibility lookup for callers that do not hold a `ScanContext`. Resolve
@@ -1182,13 +1271,21 @@ pub fn emit_kernel_cve_with_package(
     };
 
     let parsed_package = match context.distro {
-        Distro::Ubuntu | Distro::Debian => package_version.as_deref().and_then(PackageVersion::parse),
+        Distro::Ubuntu | Distro::Debian => {
+            package_version.as_deref().and_then(PackageVersion::parse)
+        }
         // PackageVersion models dpkg ordering. RPM and pacman versions stay
         // visible in package_source and are compared with their native tools.
         Distro::Fedora | Distro::Arch | Distro::Other => None,
     };
-    let package_source = match (context.distro, package_version.as_deref(), parsed_package.as_ref()) {
-        (Distro::Ubuntu | Distro::Debian, Some(raw), None) => format!("{package_source}; package version '{raw}' could not be normalized by the dpkg version parser"),
+    let package_source = match (
+        context.distro,
+        package_version.as_deref(),
+        parsed_package.as_ref(),
+    ) {
+        (Distro::Ubuntu | Distro::Debian, Some(raw), None) => format!(
+            "{package_source}; package version '{raw}' could not be normalized by the dpkg version parser"
+        ),
         _ => package_source,
     };
     let state = ComponentState::new("linux-kernel", Some(version), version_source)
@@ -1211,7 +1308,7 @@ pub fn emit_kernel_cve_with_package(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cve::{evaluate, MatchResult};
+    use crate::cve::{MatchResult, evaluate};
 
     #[test]
     fn sudo_table_matches_known_versions() {
@@ -1418,9 +1515,18 @@ mod tests {
     #[test]
     fn util_linux_cves_start_at_234() {
         for record in UTIL_LINUX_CVES {
-            assert_eq!(evaluate(record, Version::new(2, 33, 9, 0)), MatchResult::NotAffected);
-            assert_eq!(evaluate(record, Version::new(2, 34, 0, 0)), MatchResult::Affected);
-            assert_eq!(evaluate(record, Version::new(2, 37, 3, 0)), MatchResult::NotAffected);
+            assert_eq!(
+                evaluate(record, Version::new(2, 33, 9, 0)),
+                MatchResult::NotAffected
+            );
+            assert_eq!(
+                evaluate(record, Version::new(2, 34, 0, 0)),
+                MatchResult::Affected
+            );
+            assert_eq!(
+                evaluate(record, Version::new(2, 37, 3, 0)),
+                MatchResult::NotAffected
+            );
         }
     }
 
@@ -1467,27 +1573,66 @@ mod tests {
 
     #[test]
     fn sudo_2021_3156_uses_disjoint_upstream_branches() {
-        let record = SUDO_CVES.iter().find(|record| record.id == "CVE-2021-3156").unwrap();
-        assert_eq!(evaluate(record, Version::new(1, 8, 31, 2)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(1, 8, 32, 0)), MatchResult::NotAffected);
-        assert_eq!(evaluate(record, Version::new(1, 9, 4, 9)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(1, 9, 5, 2)), MatchResult::NotAffected);
+        let record = SUDO_CVES
+            .iter()
+            .find(|record| record.id == "CVE-2021-3156")
+            .unwrap();
+        assert_eq!(
+            evaluate(record, Version::new(1, 8, 31, 2)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 8, 32, 0)),
+            MatchResult::NotAffected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 4, 9)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 5, 2)),
+            MatchResult::NotAffected
+        );
     }
 
     #[test]
     fn sudo_2021_23240_has_selinux_scope_and_disjoint_ranges() {
-        let record = SUDO_CVES.iter().find(|record| record.id == "CVE-2021-23240").unwrap();
-        assert_eq!(evaluate(record, Version::new(1, 8, 31, 9)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(1, 8, 32, 0)), MatchResult::NotAffected);
-        assert_eq!(evaluate(record, Version::new(1, 9, 4, 9)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(1, 9, 5, 0)), MatchResult::NotAffected);
+        let record = SUDO_CVES
+            .iter()
+            .find(|record| record.id == "CVE-2021-23240")
+            .unwrap();
+        assert_eq!(
+            evaluate(record, Version::new(1, 8, 31, 9)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 8, 32, 0)),
+            MatchResult::NotAffected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 4, 9)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 5, 0)),
+            MatchResult::NotAffected
+        );
     }
 
     #[test]
     fn sudo_2022_43995_stops_at_1_9_12p1() {
-        let record = SUDO_CVES.iter().find(|record| record.id == "CVE-2022-43995").unwrap();
-        assert_eq!(evaluate(record, Version::new(1, 9, 12, 0)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(1, 9, 12, 1)), MatchResult::NotAffected);
+        let record = SUDO_CVES
+            .iter()
+            .find(|record| record.id == "CVE-2022-43995")
+            .unwrap();
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 12, 0)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(1, 9, 12, 1)),
+            MatchResult::NotAffected
+        );
     }
 
     #[test]
@@ -1515,17 +1660,35 @@ mod tests {
 
     #[test]
     fn polkit_2021_3560_stops_at_0119() {
-        let record = POLKIT_CVES.iter().find(|record| record.id == "CVE-2021-3560").unwrap();
-        assert_eq!(evaluate(record, Version::new(0, 118, 0, 0)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(0, 119, 0, 0)), MatchResult::NotAffected);
+        let record = POLKIT_CVES
+            .iter()
+            .find(|record| record.id == "CVE-2021-3560")
+            .unwrap();
+        assert_eq!(
+            evaluate(record, Version::new(0, 118, 0, 0)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(0, 119, 0, 0)),
+            MatchResult::NotAffected
+        );
     }
 
     #[test]
     fn shadow_2024_56433_range_includes_4170_but_remains_a_candidate() {
         let record = &SHADOW_CVES[0];
-        assert_eq!(evaluate(record, Version::new(4, 4, 0, 0)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(4, 17, 0, 0)), MatchResult::Affected);
-        assert_eq!(evaluate(record, Version::new(4, 17, 1, 0)), MatchResult::NotAffected);
+        assert_eq!(
+            evaluate(record, Version::new(4, 4, 0, 0)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(4, 17, 0, 0)),
+            MatchResult::Affected
+        );
+        assert_eq!(
+            evaluate(record, Version::new(4, 17, 1, 0)),
+            MatchResult::NotAffected
+        );
     }
 
     #[test]
@@ -1550,7 +1713,10 @@ mod tests {
 
     #[test]
     fn os_release_without_codename_is_unknown() {
-        assert_eq!(parse_os_release_codename("ID=debian\nVERSION_ID=13\n"), None);
+        assert_eq!(
+            parse_os_release_codename("ID=debian\nVERSION_ID=13\n"),
+            None
+        );
     }
 
     #[test]

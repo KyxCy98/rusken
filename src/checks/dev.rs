@@ -118,15 +118,7 @@ const SENSITIVE_DEVICES: &[SensitiveDevice] = &[
     },
 ];
 
-const SAFE_WORLD_WRITABLE: &[&str] = &[
-    "null",
-    "zero",
-    "full",
-    "random",
-    "urandom",
-    "tty",
-    "ptmx",
-];
+const SAFE_WORLD_WRITABLE: &[&str] = &["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
 
 const REQUIRED_NODES: &[&str] = &[
     "/dev/null",
@@ -214,11 +206,7 @@ fn check_devmem_config(context: &ScanContext, report: &mut Report) {
     let config = probe::kernel_config(&identity.release);
     match probe::config_enabled(&config, "CONFIG_STRICT_DEVMEM") {
         Some(true) => {
-            report.clean(
-                "dev",
-                "devmem_config",
-                "CONFIG_STRICT_DEVMEM is enabled",
-            );
+            report.clean("dev", "devmem_config", "CONFIG_STRICT_DEVMEM is enabled");
         }
         Some(false) => {
             let world_accessible = match probe::file_mode("/dev/mem") {
@@ -464,7 +452,10 @@ fn check_required_nodes(report: &mut Report) {
         Severity::High,
         "dev",
         "required",
-        format!("missing nodes: {}; the system may be broken", missing.join(", ")),
+        format!(
+            "missing nodes: {}; the system may be broken",
+            missing.join(", ")
+        ),
     );
 }
 
@@ -666,7 +657,12 @@ fn check_cpu_msr(report: &mut Report) {
 
 fn check_device_classes(report: &mut Report) {
     let classes: &[(&str, &str, Severity, &str)] = &[
-        ("/dev/input", "input", Severity::Medium, "keylogger and HID injection"),
+        (
+            "/dev/input",
+            "input",
+            Severity::Medium,
+            "keylogger and HID injection",
+        ),
         ("/dev/snd", "audio", Severity::Low, "audio capture"),
         ("/dev/video0", "video", Severity::Medium, "webcam capture"),
         ("/dev/dri", "gpu", Severity::Low, "GPU access"),

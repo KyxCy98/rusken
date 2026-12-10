@@ -90,10 +90,16 @@ fn parse_filter(arguments: &[String]) -> Result<Vec<String>, String> {
             .iter()
             .any(|name| name.eq_ignore_ascii_case(argument));
         if known == false {
-            return Err(format!("unknown check: {argument}; use --list to view available checks"));
+            return Err(format!(
+                "unknown check: {argument}; use --list to view available checks"
+            ));
         }
 
-        if filter.iter().any(|existing: &String| existing.eq_ignore_ascii_case(argument)) == false {
+        if filter
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(argument))
+            == false
+        {
             filter.push(argument.clone());
         }
     }

@@ -602,11 +602,7 @@ fn check_rule(rule: &SysctlRule, report: &mut Report) {
         Ok(value) => value,
         Err(error) => {
             if error.kind() == std::io::ErrorKind::NotFound {
-                report.info(
-                    "sysctl",
-                    rule.label,
-                    "not exposed by this kernel",
-                );
+                report.info("sysctl", rule.label, "not exposed by this kernel");
                 return;
             }
             if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -617,11 +613,7 @@ fn check_rule(rule: &SysctlRule, report: &mut Report) {
                 );
                 return;
             }
-            report.info(
-                "sysctl",
-                rule.label,
-                format!("read error: {error}"),
-            );
+            report.info("sysctl", rule.label, format!("read error: {error}"));
             return;
         }
     };
@@ -788,7 +780,9 @@ mod tests {
     #[test]
     fn core_pattern_validator() {
         assert!(is_core_pattern_safe("core"));
-        assert!(is_core_pattern_safe("|/usr/lib/systemd/systemd-coredump %P"));
+        assert!(is_core_pattern_safe(
+            "|/usr/lib/systemd/systemd-coredump %P"
+        ));
         assert!(!is_core_pattern_safe("|/tmp/evil-helper %p"));
     }
 

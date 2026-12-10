@@ -51,8 +51,8 @@ impl Logger {
                 finding.confidence.label()
             );
 
-            let priority = finding.severity == Severity::Critical
-                || finding.severity == Severity::High;
+            let priority =
+                finding.severity == Severity::Critical || finding.severity == Severity::High;
 
             let mut marker = "  ";
             if priority {
@@ -76,9 +76,7 @@ impl Logger {
                 writeln!(
                     output,
                     "\t{marker}[{tag}] {:<30} {}  id={}",
-                    finding.title,
-                    finding.evidence,
-                    finding.id
+                    finding.title, finding.evidence, finding.id
                 )?;
             }
 
@@ -120,9 +118,7 @@ impl Logger {
                 if finding.outcome != Outcome::Finding {
                     continue;
                 }
-                if finding.severity != Severity::Critical
-                    && finding.severity != Severity::High
-                {
+                if finding.severity != Severity::Critical && finding.severity != Severity::High {
                     continue;
                 }
 
@@ -250,13 +246,21 @@ mod tests {
         let logger = Logger::with_color(false);
         let mut output = Vec::new();
         logger.write_report(&report, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "No inspection results.\n");
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "No inspection results.\n"
+        );
     }
 
     #[test]
     fn report_output_contains_outcome_validation_and_stable_id() {
         let mut report = Report::new();
-        report.suspected(Severity::High, "kernel", "userns", "policy permits creation");
+        report.suspected(
+            Severity::High,
+            "kernel",
+            "userns",
+            "policy permits creation",
+        );
         let logger = Logger::with_color(false);
         let mut output = Vec::new();
         logger.write_report(&report, &mut output).unwrap();
@@ -280,7 +284,12 @@ mod tests {
     #[test]
     fn summary_lists_only_critical_and_high_findings() {
         let mut report = Report::new();
-        report.confirmed(Severity::Critical, "kernel", "critical risk", "critical evidence");
+        report.confirmed(
+            Severity::Critical,
+            "kernel",
+            "critical risk",
+            "critical evidence",
+        );
         report.suspected(Severity::High, "sudo", "high risk", "high evidence");
         report.suspected(Severity::Medium, "mounts", "medium risk", "medium evidence");
 

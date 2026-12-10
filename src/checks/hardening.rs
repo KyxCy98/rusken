@@ -39,7 +39,6 @@ enum PackageLookup {
     Unavailable(String),
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GraceTime {
     Zero,
@@ -66,13 +65,16 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     check_systemd_cves(context, report);
 }
 
-
 fn check_selinux(report: &mut Report) {
     let enforce_path = "/sys/fs/selinux/enforce";
     let value = match fs::read_to_string(enforce_path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.info("hardening", "SELinux", "SELinux enforcement interface is not present; this is distribution-dependent");
+            report.info(
+                "hardening",
+                "SELinux",
+                "SELinux enforcement interface is not present; this is distribution-dependent",
+            );
             return;
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -80,19 +82,37 @@ fn check_selinux(report: &mut Report) {
             return;
         }
         Err(error) => {
-            report.unverified(Severity::Low, "hardening", "SELinux", format!("cannot read enforcement state: {error}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "SELinux",
+                format!("cannot read enforcement state: {error}"),
+            );
             return;
         }
     };
 
     match value.trim() {
         "1" => report.clean("hardening", "SELinux", "enforcing"),
-        "0" => report.info("hardening", "SELinux", "permissive mode; enforcement policy is not blocking violations"),
-        other => report.unverified(Severity::Low, "hardening", "SELinux", format!("unrecognized enforcement value: {other}")),
+        "0" => report.info(
+            "hardening",
+            "SELinux",
+            "permissive mode; enforcement policy is not blocking violations",
+        ),
+        other => report.unverified(
+            Severity::Low,
+            "hardening",
+            "SELinux",
+            format!("unrecognized enforcement value: {other}"),
+        ),
     }
 
     if let Ok(policy_version) = fs::read_to_string("/sys/fs/selinux/policyvers") {
-        report.info("hardening", "SELinux policy", format!("policy version {}", policy_version.trim()));
+        report.info(
+            "hardening",
+            "SELinux policy",
+            format!("policy version {}", policy_version.trim()),
+        );
     }
 }
 
@@ -100,7 +120,11 @@ fn check_apparmor(report: &mut Report) {
     let enabled = match fs::read_to_string("/sys/module/apparmor/parameters/enabled") {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.info("hardening", "AppArmor", "kernel AppArmor interface is not present");
+            report.info(
+                "hardening",
+                "AppArmor",
+                "kernel AppArmor interface is not present",
+            );
             return;
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -108,35 +132,68 @@ fn check_apparmor(report: &mut Report) {
             return;
         }
         Err(error) => {
-            report.unverified(Severity::Low, "hardening", "AppArmor", format!("cannot read enabled state: {error}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "AppArmor",
+                format!("cannot read enabled state: {error}"),
+            );
             return;
         }
     };
 
     if !enabled.trim().eq_ignore_ascii_case("Y") {
-        report.info("hardening", "AppArmor", format!("kernel interface reports enabled={}; profile enforcement is inactive", enabled.trim()));
+        report.info(
+            "hardening",
+            "AppArmor",
+            format!(
+                "kernel interface reports enabled={}; profile enforcement is inactive",
+                enabled.trim()
+            ),
+        );
         return;
     }
 
     let profiles = match fs::read_to_string("/sys/kernel/security/apparmor/profiles") {
         Ok(profiles) => profiles,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            report.inaccessible("hardening", "AppArmor", "AppArmor is enabled but its profile list is not readable");
+            report.inaccessible(
+                "hardening",
+                "AppArmor",
+                "AppArmor is enabled but its profile list is not readable",
+            );
             return;
         }
         Err(error) => {
-            report.unverified(Severity::Low, "hardening", "AppArmor", format!("enabled state is known but profiles cannot be inspected: {error}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "AppArmor",
+                format!("enabled state is known but profiles cannot be inspected: {error}"),
+            );
             return;
         }
     };
 
     let (enforcing, complain) = apparmor_profile_counts(&profiles);
     if enforcing > 0 {
-        report.clean("hardening", "AppArmor", format!("enabled; {enforcing} enforcing profile(s), {complain} complain profile(s)"));
+        report.clean(
+            "hardening",
+            "AppArmor",
+            format!("enabled; {enforcing} enforcing profile(s), {complain} complain profile(s)"),
+        );
     } else if complain > 0 {
-        report.info("hardening", "AppArmor", format!("enabled, but all {complain} loaded profile(s) are in complain mode"));
+        report.info(
+            "hardening",
+            "AppArmor",
+            format!("enabled, but all {complain} loaded profile(s) are in complain mode"),
+        );
     } else {
-        report.info("hardening", "AppArmor", "enabled but no profiles are loaded; enforcement coverage is not established");
+        report.info(
+            "hardening",
+            "AppArmor",
+            "enabled but no profiles are loaded; enforcement coverage is not established",
+        );
     }
 }
 
@@ -159,14 +216,22 @@ fn apparmor_profile_counts(text: &str) -> (usize, usize) {
 fn check_smack(report: &mut Report) {
     let root = Path::new("/sys/fs/smackfs");
     if !root.is_dir() {
-        report.info("hardening", "Smack", "Smack filesystem interface is not mounted");
+        report.info(
+            "hardening",
+            "Smack",
+            "Smack filesystem interface is not mounted",
+        );
         return;
     }
 
     let ambient = match fs::read_to_string(root.join("ambient")) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            report.inaccessible("hardening", "Smack", "Smack is present but ambient label is unreadable");
+            report.inaccessible(
+                "hardening",
+                "Smack",
+                "Smack is present but ambient label is unreadable",
+            );
             return;
         }
         Err(error) => {
@@ -183,14 +248,21 @@ fn check_smack(report: &mut Report) {
     report.info(
         "hardening",
         "Smack",
-        format!("Smack interface mounted; ambient label is {}", ambient.trim()),
+        format!(
+            "Smack interface mounted; ambient label is {}",
+            ambient.trim()
+        ),
     );
 }
 
 fn check_tomoyo(report: &mut Report) {
     let root = Path::new("/sys/kernel/security/tomoyo");
     if !root.is_dir() {
-        report.info("hardening", "TOMOYO", "TOMOYO securityfs interface is not present");
+        report.info(
+            "hardening",
+            "TOMOYO",
+            "TOMOYO securityfs interface is not present",
+        );
         return;
     }
 
@@ -242,11 +314,20 @@ fn check_lockdown(report: &mut Report) {
             return;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.info("hardening", "lockdown", "interface is unavailable; support depends on kernel configuration and boot mode");
+            report.info(
+                "hardening",
+                "lockdown",
+                "interface is unavailable; support depends on kernel configuration and boot mode",
+            );
             return;
         }
         Err(error) => {
-            report.unverified(Severity::Low, "hardening", "lockdown", format!("cannot inspect lockdown interface: {error}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "lockdown",
+                format!("cannot inspect lockdown interface: {error}"),
+            );
             return;
         }
     };
@@ -257,16 +338,29 @@ fn check_lockdown(report: &mut Report) {
     } else if value.contains("[integrity]") {
         report.clean("hardening", "lockdown", "integrity mode is active");
     } else if value.contains("[none]") {
-        report.info("hardening", "lockdown", "lockdown mode is none; this is a hardening choice, not proof of a vulnerability");
+        report.info(
+            "hardening",
+            "lockdown",
+            "lockdown mode is none; this is a hardening choice, not proof of a vulnerability",
+        );
     } else {
-        report.unverified(Severity::Low, "hardening", "lockdown", format!("unrecognized lockdown interface value: {value}"));
+        report.unverified(
+            Severity::Low,
+            "hardening",
+            "lockdown",
+            format!("unrecognized lockdown interface value: {value}"),
+        );
     }
 }
 
 fn check_ima(report: &mut Report) {
     let root = Path::new("/sys/kernel/security/ima");
     if !root.is_dir() {
-        report.info("hardening", "IMA", "IMA securityfs interface is not present");
+        report.info(
+            "hardening",
+            "IMA",
+            "IMA securityfs interface is not present",
+        );
         return;
     }
 
@@ -277,7 +371,12 @@ fn check_ima(report: &mut Report) {
             return;
         }
         Err(error) => {
-            report.unverified(Severity::Low, "hardening", "IMA", format!("IMA interface exists but policy cannot be inspected: {error}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "IMA",
+                format!("IMA interface exists but policy cannot be inspected: {error}"),
+            );
             return;
         }
     };
@@ -302,20 +401,43 @@ fn check_ima(report: &mut Report) {
     }
 
     if active_rules == 0 {
-        report.info("hardening", "IMA", "IMA interface is present but no active policy rules were exposed");
+        report.info(
+            "hardening",
+            "IMA",
+            "IMA interface is present but no active policy rules were exposed",
+        );
     } else {
         report.info("hardening", "IMA", format!("{active_rules} policy rule(s): measure={measure}, appraise={appraise}, audit={audit}"));
         if appraise > 0 {
-            report.clean("hardening", "IMA appraisal", format!("{appraise} appraisal rule(s) present"));
+            report.clean(
+                "hardening",
+                "IMA appraisal",
+                format!("{appraise} appraisal rule(s) present"),
+            );
         } else {
-            report.info("hardening", "IMA appraisal", "no appraisal rule was identified; appraisal is an optional deployment policy");
+            report.info(
+                "hardening",
+                "IMA appraisal",
+                "no appraisal rule was identified; appraisal is an optional deployment policy",
+            );
         }
     }
 
     let measurement = root.join("ascii_runtime_measurements");
     match fs::metadata(&measurement) {
-        Ok(metadata) => report.info("hardening", "IMA measurement", format!("measurement interface present; current size {} bytes", metadata.len())),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => report.inaccessible("hardening", "IMA measurement", "measurement metadata is not readable"),
+        Ok(metadata) => report.info(
+            "hardening",
+            "IMA measurement",
+            format!(
+                "measurement interface present; current size {} bytes",
+                metadata.len()
+            ),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => report.inaccessible(
+            "hardening",
+            "IMA measurement",
+            "measurement metadata is not readable",
+        ),
         Err(_) => {}
     }
 }
@@ -324,7 +446,11 @@ fn check_seccomp(report: &mut Report) {
     let status = match fs::read_to_string("/proc/self/status") {
         Ok(status) => status,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            report.inaccessible("hardening", "seccomp (self)", "/proc/self/status is not readable");
+            report.inaccessible(
+                "hardening",
+                "seccomp (self)",
+                "/proc/self/status is not readable",
+            );
             return;
         }
         Err(error) => {
@@ -380,7 +506,11 @@ fn check_seccomp(report: &mut Report) {
     }
 
     if Path::new("/proc/sys/kernel/seccomp/actions_avail").exists() {
-        report.info("hardening", "seccomp", "kernel exposes the seccomp actions interface");
+        report.info(
+            "hardening",
+            "seccomp",
+            "kernel exposes the seccomp actions interface",
+        );
     }
 }
 
@@ -407,24 +537,50 @@ fn check_module_signing(report: &mut Report) {
     let parameter = "/sys/module/module/parameters/sig_enforce";
     if let Ok(value) = fs::read_to_string(parameter) {
         match value.trim() {
-            "1" | "Y" | "y" => report.clean("hardening", "module_sig", "runtime module signature enforcement is enabled"),
-            "0" | "N" | "n" => report.info("hardening", "module_sig", "runtime module signature enforcement is disabled"),
-            other => report.unverified(Severity::Low, "hardening", "module_sig", format!("unrecognized runtime signature enforcement value: {other}")),
+            "1" | "Y" | "y" => report.clean(
+                "hardening",
+                "module_sig",
+                "runtime module signature enforcement is enabled",
+            ),
+            "0" | "N" | "n" => report.info(
+                "hardening",
+                "module_sig",
+                "runtime module signature enforcement is disabled",
+            ),
+            other => report.unverified(
+                Severity::Low,
+                "hardening",
+                "module_sig",
+                format!("unrecognized runtime signature enforcement value: {other}"),
+            ),
         }
         return;
     }
 
     match kernel_cmdline_value("module.sig_enforce") {
         Some(value) if value == "1" => {
-            report.clean("hardening", "module_sig", "module.sig_enforce=1 is present on the kernel command line");
+            report.clean(
+                "hardening",
+                "module_sig",
+                "module.sig_enforce=1 is present on the kernel command line",
+            );
             return;
         }
         Some(value) if value == "0" => {
-            report.info("hardening", "module_sig", "module.sig_enforce=0 is present on the kernel command line");
+            report.info(
+                "hardening",
+                "module_sig",
+                "module.sig_enforce=0 is present on the kernel command line",
+            );
             return;
         }
         Some(value) => {
-            report.unverified(Severity::Low, "hardening", "module_sig", format!("unrecognized module.sig_enforce value: {value}"));
+            report.unverified(
+                Severity::Low,
+                "hardening",
+                "module_sig",
+                format!("unrecognized module.sig_enforce value: {value}"),
+            );
             return;
         }
         None => {}
@@ -584,27 +740,115 @@ struct ElfIdentity {
 }
 
 const SECURITY_BINARY_INVENTORY: &[BinarySpec] = &[
-    BinarySpec { name: "sudo", purpose: "privilege delegation", paths: &["/usr/bin/sudo", "/bin/sudo", "/usr/sbin/sudo", "/sbin/sudo"] },
-    BinarySpec { name: "su", purpose: "user identity switching", paths: &["/usr/bin/su", "/bin/su", "/usr/sbin/su", "/sbin/su"] },
-    BinarySpec { name: "pkexec", purpose: "polkit privileged execution", paths: &["/usr/bin/pkexec", "/bin/pkexec"] },
-    BinarySpec { name: "passwd", purpose: "account password management", paths: &["/usr/bin/passwd", "/bin/passwd"] },
-    BinarySpec { name: "chage", purpose: "account aging management", paths: &["/usr/bin/chage", "/bin/chage"] },
-    BinarySpec { name: "chfn", purpose: "account finger information management", paths: &["/usr/bin/chfn", "/bin/chfn"] },
-    BinarySpec { name: "chsh", purpose: "account login shell management", paths: &["/usr/bin/chsh", "/bin/chsh"] },
-    BinarySpec { name: "newgrp", purpose: "supplementary group switching", paths: &["/usr/bin/newgrp", "/bin/newgrp"] },
-    BinarySpec { name: "gpasswd", purpose: "group password administration", paths: &["/usr/bin/gpasswd", "/bin/gpasswd"] },
-    BinarySpec { name: "mount", purpose: "filesystem mount administration", paths: &["/usr/bin/mount", "/bin/mount"] },
-    BinarySpec { name: "umount", purpose: "filesystem unmount administration", paths: &["/usr/bin/umount", "/bin/umount"] },
-    BinarySpec { name: "fusermount", purpose: "FUSE mount helper", paths: &["/usr/bin/fusermount", "/bin/fusermount"] },
-    BinarySpec { name: "fusermount3", purpose: "FUSE3 mount helper", paths: &["/usr/bin/fusermount3", "/bin/fusermount3"] },
-    BinarySpec { name: "ssh", purpose: "OpenSSH client", paths: &["/usr/bin/ssh", "/bin/ssh"] },
-    BinarySpec { name: "ssh-agent", purpose: "OpenSSH authentication agent", paths: &["/usr/bin/ssh-agent", "/bin/ssh-agent"] },
-    BinarySpec { name: "sshd", purpose: "OpenSSH server daemon", paths: &["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"] },
-    BinarySpec { name: "systemctl", purpose: "systemd service manager interface", paths: &["/usr/bin/systemctl", "/bin/systemctl"] },
-    BinarySpec { name: "journalctl", purpose: "systemd journal inspection", paths: &["/usr/bin/journalctl", "/bin/journalctl"] },
-    BinarySpec { name: "polkitd", purpose: "polkit authorization daemon", paths: &["/usr/lib/polkit-1/polkitd", "/usr/libexec/polkit-1/polkitd", "/usr/lib/polkit/polkitd"] },
-    BinarySpec { name: "pkcheck", purpose: "polkit authorization query", paths: &["/usr/bin/pkcheck", "/bin/pkcheck"] },
-    BinarySpec { name: "pkaction", purpose: "polkit action inspection", paths: &["/usr/bin/pkaction", "/bin/pkaction"] },
+    BinarySpec {
+        name: "sudo",
+        purpose: "privilege delegation",
+        paths: &["/usr/bin/sudo", "/bin/sudo", "/usr/sbin/sudo", "/sbin/sudo"],
+    },
+    BinarySpec {
+        name: "su",
+        purpose: "user identity switching",
+        paths: &["/usr/bin/su", "/bin/su", "/usr/sbin/su", "/sbin/su"],
+    },
+    BinarySpec {
+        name: "pkexec",
+        purpose: "polkit privileged execution",
+        paths: &["/usr/bin/pkexec", "/bin/pkexec"],
+    },
+    BinarySpec {
+        name: "passwd",
+        purpose: "account password management",
+        paths: &["/usr/bin/passwd", "/bin/passwd"],
+    },
+    BinarySpec {
+        name: "chage",
+        purpose: "account aging management",
+        paths: &["/usr/bin/chage", "/bin/chage"],
+    },
+    BinarySpec {
+        name: "chfn",
+        purpose: "account finger information management",
+        paths: &["/usr/bin/chfn", "/bin/chfn"],
+    },
+    BinarySpec {
+        name: "chsh",
+        purpose: "account login shell management",
+        paths: &["/usr/bin/chsh", "/bin/chsh"],
+    },
+    BinarySpec {
+        name: "newgrp",
+        purpose: "supplementary group switching",
+        paths: &["/usr/bin/newgrp", "/bin/newgrp"],
+    },
+    BinarySpec {
+        name: "gpasswd",
+        purpose: "group password administration",
+        paths: &["/usr/bin/gpasswd", "/bin/gpasswd"],
+    },
+    BinarySpec {
+        name: "mount",
+        purpose: "filesystem mount administration",
+        paths: &["/usr/bin/mount", "/bin/mount"],
+    },
+    BinarySpec {
+        name: "umount",
+        purpose: "filesystem unmount administration",
+        paths: &["/usr/bin/umount", "/bin/umount"],
+    },
+    BinarySpec {
+        name: "fusermount",
+        purpose: "FUSE mount helper",
+        paths: &["/usr/bin/fusermount", "/bin/fusermount"],
+    },
+    BinarySpec {
+        name: "fusermount3",
+        purpose: "FUSE3 mount helper",
+        paths: &["/usr/bin/fusermount3", "/bin/fusermount3"],
+    },
+    BinarySpec {
+        name: "ssh",
+        purpose: "OpenSSH client",
+        paths: &["/usr/bin/ssh", "/bin/ssh"],
+    },
+    BinarySpec {
+        name: "ssh-agent",
+        purpose: "OpenSSH authentication agent",
+        paths: &["/usr/bin/ssh-agent", "/bin/ssh-agent"],
+    },
+    BinarySpec {
+        name: "sshd",
+        purpose: "OpenSSH server daemon",
+        paths: &["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"],
+    },
+    BinarySpec {
+        name: "systemctl",
+        purpose: "systemd service manager interface",
+        paths: &["/usr/bin/systemctl", "/bin/systemctl"],
+    },
+    BinarySpec {
+        name: "journalctl",
+        purpose: "systemd journal inspection",
+        paths: &["/usr/bin/journalctl", "/bin/journalctl"],
+    },
+    BinarySpec {
+        name: "polkitd",
+        purpose: "polkit authorization daemon",
+        paths: &[
+            "/usr/lib/polkit-1/polkitd",
+            "/usr/libexec/polkit-1/polkitd",
+            "/usr/lib/polkit/polkitd",
+        ],
+    },
+    BinarySpec {
+        name: "pkcheck",
+        purpose: "polkit authorization query",
+        paths: &["/usr/bin/pkcheck", "/bin/pkcheck"],
+    },
+    BinarySpec {
+        name: "pkaction",
+        purpose: "polkit action inspection",
+        paths: &["/usr/bin/pkaction", "/bin/pkaction"],
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -704,7 +948,11 @@ fn inspect_binary_spec(spec: &BinarySpec, report: &mut Report) -> BinaryInventor
                 Ok(Some(identity)) => format!(
                     "ELF{} {}-endian machine={} ({})",
                     if identity.class == 1 { 32 } else { 64 },
-                    if identity.endian == 1 { "little" } else { "big" },
+                    if identity.endian == 1 {
+                        "little"
+                    } else {
+                        "big"
+                    },
                     identity.machine,
                     elf_machine_name(identity.machine),
                 ),
@@ -756,7 +1004,11 @@ fn inspect_binary_spec(spec: &BinarySpec, report: &mut Report) -> BinaryInventor
             report.inaccessible(
                 "hardening",
                 format!("binary/{}", spec.name),
-                format!("cannot inspect known path(s): {}; purpose={}", denied_paths.join(", "), spec.purpose),
+                format!(
+                    "cannot inspect known path(s): {}; purpose={}",
+                    denied_paths.join(", "),
+                    spec.purpose
+                ),
             );
             BinaryInventoryState::Inaccessible
         }
@@ -765,7 +1017,11 @@ fn inspect_binary_spec(spec: &BinarySpec, report: &mut Report) -> BinaryInventor
                 Severity::Low,
                 "hardening",
                 format!("binary/{}", spec.name),
-                format!("no usable executable found; {}; purpose={}", other_errors.join("; "), spec.purpose),
+                format!(
+                    "no usable executable found; {}; purpose={}",
+                    other_errors.join("; "),
+                    spec.purpose
+                ),
             );
             BinaryInventoryState::Unverified
         }
@@ -809,7 +1065,11 @@ fn parse_elf_identity(header: &[u8]) -> Option<ElfIdentity> {
     } else {
         u16::from_be_bytes([header[18], header[19]])
     };
-    Some(ElfIdentity { class, endian, machine })
+    Some(ElfIdentity {
+        class,
+        endian,
+        machine,
+    })
 }
 
 fn elf_machine_name(machine: u16) -> &'static str {
@@ -850,7 +1110,9 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
         );
     }
     let version_source = match (&version_text, &upstream) {
-        (Some(package), Some(upstream)) => format!("native package {package}; upstream version {upstream}"),
+        (Some(package), Some(upstream)) => {
+            format!("native package {package}; upstream version {upstream}")
+        }
         _ => String::from("polkit package version is unavailable"),
     };
 
@@ -864,7 +1126,11 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
     }
 
     if binary.is_none() && version_text.is_none() {
-        report.info("hardening", "pkexec", "pkexec and installed polkit package metadata were not found");
+        report.info(
+            "hardening",
+            "pkexec",
+            "pkexec and installed polkit package metadata were not found",
+        );
         return;
     }
 
@@ -874,22 +1140,32 @@ fn check_pkexec(context: &ScanContext, report: &mut Report) {
             report.info(
                 "hardening",
                 "pkexec binary",
-                format!("{} uid={} gid={} mode={mode:o}", path.display(), metadata.uid(), metadata.gid()),
+                format!(
+                    "{} uid={} gid={} mode={mode:o}",
+                    path.display(),
+                    metadata.uid(),
+                    metadata.gid()
+                ),
             );
         }
-        None => report.info("hardening", "pkexec binary", "pkexec executable was not found"),
+        None => report.info(
+            "hardening",
+            "pkexec binary",
+            "pkexec executable was not found",
+        ),
     }
 
-    let package_version = version_text
-        .as_deref()
-        .and_then(PackageVersion::parse);
+    let package_version = version_text.as_deref().and_then(PackageVersion::parse);
     let changelog = probe::package_changelog_any(&["polkitd", "policykit-1", "polkit"]);
 
     for record in cvedb::POLKIT_CVES {
         let (reachability, reason) = match record.id {
             "CVE-2021-4034" => pkexec_reachability(binary.as_ref()),
             "CVE-2021-3560" => reachability_from_process("polkitd"),
-            _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists")),
+            _ => (
+                Reachability::Unknown,
+                String::from("no CVE-specific prerequisite evaluator exists"),
+            ),
         };
 
         let (patch, patch_reason) = validation::resolve_patch(
@@ -930,17 +1206,27 @@ fn inspect_pkexec() -> Option<(std::path::PathBuf, fs::Metadata)> {
     return None;
 }
 
-fn pkexec_reachability(binary: Option<&(std::path::PathBuf, fs::Metadata)>) -> (Reachability, String) {
+fn pkexec_reachability(
+    binary: Option<&(std::path::PathBuf, fs::Metadata)>,
+) -> (Reachability, String) {
     let (path, metadata) = match binary {
         Some(binary) => binary,
-        None => return (Reachability::NotReachable, String::from("pkexec executable is not installed")),
+        None => {
+            return (
+                Reachability::NotReachable,
+                String::from("pkexec executable is not installed"),
+            );
+        }
     };
 
     let mode = metadata.permissions().mode();
     if !pkexec_mode_is_reachable(metadata.uid(), mode) {
         return (
             Reachability::NotReachable,
-            format!("pkexec is not a root-owned SUID executable (uid={}, mode={mode:o})", metadata.uid()),
+            format!(
+                "pkexec is not a root-owned SUID executable (uid={}, mode={mode:o})",
+                metadata.uid()
+            ),
         );
     }
 
@@ -954,7 +1240,9 @@ fn pkexec_reachability(binary: Option<&(std::path::PathBuf, fs::Metadata)>) -> (
         None => {
             return (
                 Reachability::Unknown,
-                String::from("pkexec is root-owned and SUID, but mount flags could not be verified"),
+                String::from(
+                    "pkexec is root-owned and SUID, but mount flags could not be verified",
+                ),
             );
         }
         Some(false) => {}
@@ -962,7 +1250,9 @@ fn pkexec_reachability(binary: Option<&(std::path::PathBuf, fs::Metadata)>) -> (
 
     return (
         Reachability::Reachable,
-        String::from("pkexec is root-owned SUID on a mount without nosuid; CVE-specific package patch state is evaluated separately"),
+        String::from(
+            "pkexec is root-owned SUID on a mount without nosuid; CVE-specific package patch state is evaluated separately",
+        ),
     );
 }
 
@@ -1011,7 +1301,11 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
     let package_text = match package {
         PackageLookup::Found(version) => version,
         PackageLookup::Missing => {
-            report.info("hardening", "cve glibc", "libc6 package metadata was not found");
+            report.info(
+                "hardening",
+                "cve glibc",
+                "libc6 package metadata was not found",
+            );
             return;
         }
         PackageLookup::Unavailable(reason) => {
@@ -1049,9 +1343,18 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
     let changelog = probe::package_changelog_any(&["libc6", "glibc"]);
     let (setuid_reachability, setuid_reason) = validation::setuid_reachability(
         &[
-            "/usr/bin/su", "/bin/su", "/usr/bin/sudo", "/bin/sudo", "/usr/bin/passwd",
-            "/usr/bin/pkexec", "/bin/mount", "/usr/bin/mount", "/usr/bin/chsh",
-            "/usr/bin/chfn", "/usr/bin/newgrp", "/usr/bin/gpasswd",
+            "/usr/bin/su",
+            "/bin/su",
+            "/usr/bin/sudo",
+            "/bin/sudo",
+            "/usr/bin/passwd",
+            "/usr/bin/pkexec",
+            "/bin/mount",
+            "/usr/bin/mount",
+            "/usr/bin/chsh",
+            "/usr/bin/chfn",
+            "/usr/bin/newgrp",
+            "/usr/bin/gpasswd",
         ],
         "glibc SUID consumer",
     );
@@ -1061,13 +1364,20 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
             "CVE-2023-4911" => (setuid_reachability, setuid_reason.clone()),
             "CVE-2023-6246" => (
                 Reachability::Unknown,
-                String::from("glibc is installed; vulnerable syslog call-path usage by privileged consumers was not established"),
+                String::from(
+                    "glibc is installed; vulnerable syslog call-path usage by privileged consumers was not established",
+                ),
             ),
             "CVE-2024-2961" => (
                 Reachability::Unknown,
-                String::from("glibc is installed; affected iconv conversion usage by a relevant application was not established"),
+                String::from(
+                    "glibc is installed; affected iconv conversion usage by a relevant application was not established",
+                ),
             ),
-            _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists")),
+            _ => (
+                Reachability::Unknown,
+                String::from("no CVE-specific prerequisite evaluator exists"),
+            ),
         };
 
         let (patch, patch_reason) = validation::resolve_patch(
@@ -1085,7 +1395,10 @@ fn check_glibc_cves(context: &ScanContext, report: &mut Report) {
         )
         .with_reachability(reachability, reason)
         .with_patch(patch, patch_reason)
-        .with_package(package_version.clone(), format!("native package {package_text}"))
+        .with_package(
+            package_version.clone(),
+            format!("native package {package_text}"),
+        )
         .with_context(context);
 
         validation::emit_cve(
@@ -1142,7 +1455,14 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                         reason.push_str("; the main configuration contains a non-zero LoginGraceTime, but the running daemon's effective configuration was not verified");
                     }
                 }
-                ("openssh-server", Some(version), source, reachability, reason, Severity::High)
+                (
+                    "openssh-server",
+                    Some(version),
+                    source,
+                    reachability,
+                    reason,
+                    Severity::High,
+                )
             }
             "CVE-2024-6409" => {
                 let (version, source) = match &server_version {
@@ -1157,7 +1477,9 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                     Some(version),
                     source,
                     Reachability::Unknown,
-                    String::from("CVE-2024-6409 is vendor-build-specific; generic upstream version and sshd process presence do not establish applicability"),
+                    String::from(
+                        "CVE-2024-6409 is vendor-build-specific; generic upstream version and sshd process presence do not establish applicability",
+                    ),
                     Severity::High,
                 )
             }
@@ -1173,12 +1495,21 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                 let (reachability, reason) = if process_state == Reachability::Reachable {
                     (
                         Reachability::Unknown,
-                        format!("{process_reason}; agent forwarding and vulnerable PKCS#11 provider use were not established"),
+                        format!(
+                            "{process_reason}; agent forwarding and vulnerable PKCS#11 provider use were not established"
+                        ),
                     )
                 } else {
                     (process_state, process_reason)
                 };
-                ("openssh-client", Some(version), source, reachability, reason, Severity::High)
+                (
+                    "openssh-client",
+                    Some(version),
+                    source,
+                    reachability,
+                    reason,
+                    Severity::High,
+                )
             }
             "CVE-2023-48795" => {
                 let server_matches = server_version
@@ -1214,7 +1545,9 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
                     Some(version),
                     source,
                     Reachability::Unknown,
-                    String::from("Terrapin applicability depends on negotiated transport algorithms and endpoint role; package presence alone is insufficient"),
+                    String::from(
+                        "Terrapin applicability depends on negotiated transport algorithms and endpoint role; package presence alone is insufficient",
+                    ),
                     Severity::Medium,
                 )
             }
@@ -1223,20 +1556,14 @@ fn check_openssh_cves(context: &ScanContext, report: &mut Report) {
 
         let (selected_package_version, changelog_packages): (&Option<PackageVersion>, &[&str]) =
             match package {
-                "openssh-server" => (
-                    &server_package_version,
-                    &["openssh-server", "openssh"],
-                ),
+                "openssh-server" => (&server_package_version, &["openssh-server", "openssh"]),
                 "openssh-client" => (
                     &client_package_version,
                     &["openssh-client", "openssh-clients", "openssh"],
                 ),
                 _ => {
                     if server_package_version.is_some() {
-                        (
-                            &server_package_version,
-                            &["openssh-server", "openssh"],
-                        )
+                        (&server_package_version, &["openssh-server", "openssh"])
                     } else {
                         (
                             &client_package_version,
@@ -1331,10 +1658,16 @@ fn check_systemd_cves(context: &ScanContext, report: &mut Report) {
             "CVE-2021-33910" => (journald_state.0, journald_state.1.clone(), Severity::High),
             "CVE-2023-26604" => (
                 Reachability::Unknown,
-                String::from("systemd package is installed; affected pager invocation and environment context were not established"),
+                String::from(
+                    "systemd package is installed; affected pager invocation and environment context were not established",
+                ),
                 Severity::Medium,
             ),
-            _ => (Reachability::Unknown, String::from("no CVE-specific prerequisite evaluator exists"), Severity::Medium),
+            _ => (
+                Reachability::Unknown,
+                String::from("no CVE-specific prerequisite evaluator exists"),
+                Severity::Medium,
+            ),
         };
 
         let (patch, patch_reason) = validation::resolve_patch(
@@ -1364,9 +1697,18 @@ fn check_systemd_cves(context: &ScanContext, report: &mut Report) {
 
 fn reachability_from_process(name: &str) -> (Reachability, String) {
     match process_running(name) {
-        Some(true) => (Reachability::Reachable, format!("{name} process is running")),
-        Some(false) => (Reachability::NotReachable, format!("{name} process is not running")),
-        None => (Reachability::Unknown, format!("{name} process state could not be inspected")),
+        Some(true) => (
+            Reachability::Reachable,
+            format!("{name} process is running"),
+        ),
+        Some(false) => (
+            Reachability::NotReachable,
+            format!("{name} process is not running"),
+        ),
+        None => (
+            Reachability::Unknown,
+            format!("{name} process state could not be inspected"),
+        ),
     }
 }
 
@@ -1401,7 +1743,6 @@ fn process_running(expected: &str) -> Option<bool> {
     }
 }
 
-
 fn installed_package(names: &[&str]) -> PackageLookup {
     let mut database_seen = false;
     let mut failures = Vec::new();
@@ -1419,7 +1760,9 @@ fn installed_package(names: &[&str]) -> PackageLookup {
                     Err(error) => failures.push(format!("dpkg status: {error}")),
                 }
             } else {
-                failures.push(String::from("dpkg status database exceeds inspection size limit"));
+                failures.push(String::from(
+                    "dpkg status database exceeds inspection size limit",
+                ));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1468,15 +1811,11 @@ fn installed_package(names: &[&str]) -> PackageLookup {
     return PackageLookup::Unavailable(failures.join("; "));
 }
 
-
 const RPM_SQLITE_PATHS: &[&str] = &[
     "/usr/lib/sysimage/rpm/rpmdb.sqlite",
     "/var/lib/rpm/rpmdb.sqlite",
 ];
-const RPM_BDB_PATHS: &[&str] = &[
-    "/usr/lib/sysimage/rpm/Packages",
-    "/var/lib/rpm/Packages",
-];
+const RPM_BDB_PATHS: &[&str] = &["/usr/lib/sysimage/rpm/Packages", "/var/lib/rpm/Packages"];
 const RPM_NDB_PATHS: &[&str] = &[
     "/usr/lib/sysimage/rpm/Packages.db",
     "/var/lib/rpm/Packages.db",
@@ -1518,7 +1857,9 @@ fn find_rpm_package_version(names: &[&str]) -> Result<Option<String>, String> {
             continue;
         }
         if metadata.len() > MAX_RPM_DATABASE_SIZE {
-            errors.push(format!("{candidate} exceeds the 256 MiB RPM database limit"));
+            errors.push(format!(
+                "{candidate} exceeds the 256 MiB RPM database limit"
+            ));
             continue;
         }
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1560,7 +1901,10 @@ fn find_rpm_package_version(names: &[&str]) -> Result<Option<String>, String> {
             }
         }
         if changed_journal_state {
-            errors.push(format!("{} acquired a SQLite journal during inspection; package state is unverified", canonical.display()));
+            errors.push(format!(
+                "{} acquired a SQLite journal during inspection; package state is unverified",
+                canonical.display()
+            ));
             continue;
         }
         match database_result {
@@ -1619,12 +1963,17 @@ fn find_rpm_package_version(names: &[&str]) -> Result<Option<String>, String> {
 
 fn read_bounded_stable_file(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|error| format!("cannot open database: {error}"))?;
-    let before = file.metadata().map_err(|error| format!("cannot stat open database: {error}"))?;
+    let before = file
+        .metadata()
+        .map_err(|error| format!("cannot stat open database: {error}"))?;
     if !before.is_file() {
         return Err(String::from("database is not a regular file"));
     }
     if before.len() > maximum {
-        return Err(format!("database exceeds {} MiB inspection limit", maximum / (1024 * 1024)));
+        return Err(format!(
+            "database exceeds {} MiB inspection limit",
+            maximum / (1024 * 1024)
+        ));
     }
 
     let capacity = usize::try_from(before.len().min(16 * 1024 * 1024)).unwrap_or(0);
@@ -1633,7 +1982,9 @@ fn read_bounded_stable_file(path: &Path, maximum: u64) -> Result<Vec<u8>, String
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read database: {error}"))?;
     if bytes.len() as u64 > maximum {
-        return Err(String::from("database grew beyond inspection size limit while being read"));
+        return Err(String::from(
+            "database grew beyond inspection size limit while being read",
+        ));
     }
 
     let after = fs::metadata(path).map_err(|error| format!("cannot restat database: {error}"))?;
@@ -1643,7 +1994,9 @@ fn read_bounded_stable_file(path: &Path, maximum: u64) -> Result<Vec<u8>, String
         || before.mtime() != after.mtime()
         || before.mtime_nsec() != after.mtime_nsec()
     {
-        return Err(String::from("database changed during inspection; retry after package-manager activity finishes"));
+        return Err(String::from(
+            "database changed during inspection; retry after package-manager activity finishes",
+        ));
     }
 
     Ok(bytes)
@@ -1662,27 +2015,41 @@ fn scan_rpm_bdb_bytes(bytes: &[u8], names: &[&str]) -> Result<Option<String>, St
     let mut headers_seen = 0usize;
     let mut versions = HashSet::new();
 
-    while cursor.checked_add(16).map(|end| end <= bytes.len()).unwrap_or(false) {
+    while cursor
+        .checked_add(16)
+        .map(|end| end <= bytes.len())
+        .unwrap_or(false)
+    {
         if bytes.get(cursor..cursor + 4) != Some(&[0x8e, 0xad, 0xe8, 0x01][..]) {
             cursor += 1;
             continue;
         }
 
         let reserved = u32::from_be_bytes([
-            bytes[cursor + 4], bytes[cursor + 5], bytes[cursor + 6], bytes[cursor + 7],
+            bytes[cursor + 4],
+            bytes[cursor + 5],
+            bytes[cursor + 6],
+            bytes[cursor + 7],
         ]);
         let index_count = u32::from_be_bytes([
-            bytes[cursor + 8], bytes[cursor + 9], bytes[cursor + 10], bytes[cursor + 11],
+            bytes[cursor + 8],
+            bytes[cursor + 9],
+            bytes[cursor + 10],
+            bytes[cursor + 11],
         ]) as usize;
         let data_size = u32::from_be_bytes([
-            bytes[cursor + 12], bytes[cursor + 13], bytes[cursor + 14], bytes[cursor + 15],
+            bytes[cursor + 12],
+            bytes[cursor + 13],
+            bytes[cursor + 14],
+            bytes[cursor + 15],
         ]) as usize;
 
         if reserved != 0 || index_count == 0 || index_count > 65_536 {
             cursor += 1;
             continue;
         }
-        let header_size = match index_count.checked_mul(16)
+        let header_size = match index_count
+            .checked_mul(16)
             .and_then(|index_bytes| 16usize.checked_add(index_bytes))
             .and_then(|header_start| header_start.checked_add(data_size))
         {
@@ -1702,7 +2069,9 @@ fn scan_rpm_bdb_bytes(bytes: &[u8], names: &[&str]) -> Result<Option<String>, St
 
         headers_seen += 1;
         if headers_seen > MAX_SQLITE_ROWS {
-            return Err(String::from("RPM BDB header count exceeds inspection limit"));
+            return Err(String::from(
+                "RPM BDB header count exceeds inspection limit",
+            ));
         }
         if let Some((name, version)) = parse_rpm_header_package(&bytes[cursor..end]) {
             if names.iter().any(|candidate| *candidate == name) {
@@ -1715,10 +2084,14 @@ fn scan_rpm_bdb_bytes(bytes: &[u8], names: &[&str]) -> Result<Option<String>, St
     }
 
     if headers_seen == 0 {
-        return Err(String::from("no structurally valid RPM headers were found in the BDB Packages file"));
+        return Err(String::from(
+            "no structurally valid RPM headers were found in the BDB Packages file",
+        ));
     }
     if versions.len() > 1 {
-        return Err(String::from("multiple installed RPM package variants with different versions matched; package architecture must be resolved before CVE matching"));
+        return Err(String::from(
+            "multiple installed RPM package variants with different versions matched; package architecture must be resolved before CVE matching",
+        ));
     }
     Ok(versions.into_iter().next())
 }
@@ -1737,7 +2110,9 @@ fn read_rpm_sqlite_database(path: &Path, names: &[&str]) -> Result<Option<String
         return Err(String::from("invalid SQLite page size"));
     }
     let reserved = bytes[20] as usize;
-    let usable_size = page_size.checked_sub(reserved).ok_or_else(|| String::from("invalid SQLite reserved-byte count"))?;
+    let usable_size = page_size
+        .checked_sub(reserved)
+        .ok_or_else(|| String::from("invalid SQLite reserved-byte count"))?;
     if usable_size < 480 || bytes.len() % page_size != 0 {
         return Err(String::from("SQLite database has invalid page geometry"));
     }
@@ -1746,28 +2121,40 @@ fn read_rpm_sqlite_database(path: &Path, names: &[&str]) -> Result<Option<String
     }
     let page_count = bytes.len() / page_size;
     if page_count == 0 || page_count > (MAX_RPM_DATABASE_SIZE as usize / 512) {
-        return Err(String::from("SQLite page count is outside supported bounds"));
+        return Err(String::from(
+            "SQLite page count is outside supported bounds",
+        ));
     }
 
-    let packages_root = sqlite_find_table_root_page(&bytes, page_size, usable_size, page_count, "Packages")?
-        .ok_or_else(|| String::from("RPM SQLite database has no Packages table"))?;
+    let packages_root =
+        sqlite_find_table_root_page(&bytes, page_size, usable_size, page_count, "Packages")?
+            .ok_or_else(|| String::from("RPM SQLite database has no Packages table"))?;
 
     let mut versions = HashSet::new();
-    sqlite_visit_table_rows(&bytes, page_size, usable_size, page_count, packages_root, &mut |row| {
-        for value in row {
-            if let SqliteValue::Blob(header) = value {
-                if let Some((name, version)) = parse_rpm_header_package(header) {
-                    if names.iter().any(|candidate| *candidate == name) {
-                        versions.insert(version);
+    sqlite_visit_table_rows(
+        &bytes,
+        page_size,
+        usable_size,
+        page_count,
+        packages_root,
+        &mut |row| {
+            for value in row {
+                if let SqliteValue::Blob(header) = value {
+                    if let Some((name, version)) = parse_rpm_header_package(header) {
+                        if names.iter().any(|candidate| *candidate == name) {
+                            versions.insert(version);
+                        }
                     }
                 }
             }
-        }
-        false
-    })?;
+            false
+        },
+    )?;
 
     if versions.len() > 1 {
-        return Err(String::from("multiple installed RPM package variants with different versions matched; package architecture must be resolved before CVE matching"));
+        return Err(String::from(
+            "multiple installed RPM package variants with different versions matched; package architecture must be resolved before CVE matching",
+        ));
     }
     return Ok(versions.into_iter().next());
 }
@@ -1817,10 +2204,14 @@ where
 
     while let Some(page_number) = pending.pop() {
         if page_number == 0 || page_number as usize > page_count {
-            return Err(format!("SQLite B-tree references invalid page {page_number}"));
+            return Err(format!(
+                "SQLite B-tree references invalid page {page_number}"
+            ));
         }
         if !visited.insert(page_number) {
-            return Err(format!("SQLite B-tree contains a page cycle at {page_number}"));
+            return Err(format!(
+                "SQLite B-tree contains a page cycle at {page_number}"
+            ));
         }
         if visited.len() > page_count {
             return Err(String::from("SQLite B-tree traversal exceeded page count"));
@@ -1829,10 +2220,16 @@ where
         let page_start = (page_number as usize - 1)
             .checked_mul(page_size)
             .ok_or_else(|| String::from("SQLite page offset overflow"))?;
-        let page_end = page_start.checked_add(page_size).ok_or_else(|| String::from("SQLite page boundary overflow"))?;
-        let page = bytes.get(page_start..page_end).ok_or_else(|| String::from("SQLite page lies outside database"))?;
+        let page_end = page_start
+            .checked_add(page_size)
+            .ok_or_else(|| String::from("SQLite page boundary overflow"))?;
+        let page = bytes
+            .get(page_start..page_end)
+            .ok_or_else(|| String::from("SQLite page lies outside database"))?;
         let header_start = if page_number == 1 { 100 } else { 0 };
-        let page_type = *page.get(header_start).ok_or_else(|| String::from("truncated SQLite B-tree page header"))?;
+        let page_type = *page
+            .get(header_start)
+            .ok_or_else(|| String::from("truncated SQLite B-tree page header"))?;
 
         match page_type {
             0x05 => {
@@ -1840,17 +2237,27 @@ where
                 if page.len() < header_end {
                     return Err(String::from("truncated SQLite interior page"));
                 }
-                let cell_count = u16::from_be_bytes([page[header_start + 3], page[header_start + 4]]) as usize;
+                let cell_count =
+                    u16::from_be_bytes([page[header_start + 3], page[header_start + 4]]) as usize;
                 let rightmost = u32::from_be_bytes([
-                    page[header_start + 8], page[header_start + 9], page[header_start + 10], page[header_start + 11],
+                    page[header_start + 8],
+                    page[header_start + 9],
+                    page[header_start + 10],
+                    page[header_start + 11],
                 ]);
                 for index in 0..cell_count {
                     let pointer_start = header_start + 12 + index * 2;
                     let pointer = u16::from_be_bytes([
-                        *page.get(pointer_start).ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
-                        *page.get(pointer_start + 1).ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
+                        *page
+                            .get(pointer_start)
+                            .ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
+                        *page
+                            .get(pointer_start + 1)
+                            .ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
                     ]) as usize;
-                    let child = page.get(pointer..pointer + 4).ok_or_else(|| String::from("truncated SQLite interior cell"))?;
+                    let child = page
+                        .get(pointer..pointer + 4)
+                        .ok_or_else(|| String::from("truncated SQLite interior cell"))?;
                     let child_page = u32::from_be_bytes([child[0], child[1], child[2], child[3]]);
                     pending.push(child_page);
                 }
@@ -1861,7 +2268,8 @@ where
                 if page.len() < header_end {
                     return Err(String::from("truncated SQLite leaf page"));
                 }
-                let cell_count = u16::from_be_bytes([page[header_start + 3], page[header_start + 4]]) as usize;
+                let cell_count =
+                    u16::from_be_bytes([page[header_start + 3], page[header_start + 4]]) as usize;
                 for index in 0..cell_count {
                     rows_seen += 1;
                     if rows_seen > MAX_SQLITE_ROWS {
@@ -1869,17 +2277,33 @@ where
                     }
                     let pointer_start = header_start + 8 + index * 2;
                     let pointer = u16::from_be_bytes([
-                        *page.get(pointer_start).ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
-                        *page.get(pointer_start + 1).ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
+                        *page
+                            .get(pointer_start)
+                            .ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
+                        *page
+                            .get(pointer_start + 1)
+                            .ok_or_else(|| String::from("truncated SQLite cell pointer array"))?,
                     ]) as usize;
-                    let payload = sqlite_read_leaf_payload(bytes, page_size, usable_size, page_count, page_number, pointer)?;
-                    let row = sqlite_parse_record(&payload).ok_or_else(|| String::from("invalid SQLite record payload"))?;
+                    let payload = sqlite_read_leaf_payload(
+                        bytes,
+                        page_size,
+                        usable_size,
+                        page_count,
+                        page_number,
+                        pointer,
+                    )?;
+                    let row = sqlite_parse_record(&payload)
+                        .ok_or_else(|| String::from("invalid SQLite record payload"))?;
                     if visitor(&row) {
                         return Ok(true);
                     }
                 }
             }
-            other => return Err(format!("unsupported SQLite table B-tree page type 0x{other:02x}")),
+            other => {
+                return Err(format!(
+                    "unsupported SQLite table B-tree page type 0x{other:02x}"
+                ));
+            }
         }
     }
 
@@ -1895,14 +2319,19 @@ fn sqlite_read_leaf_payload(
     cell_offset: usize,
 ) -> Result<Vec<u8>, String> {
     let page_start = (page_number as usize - 1) * page_size;
-    let page = bytes.get(page_start..page_start + page_size).ok_or_else(|| String::from("SQLite leaf page is truncated"))?;
+    let page = bytes
+        .get(page_start..page_start + page_size)
+        .ok_or_else(|| String::from("SQLite leaf page is truncated"))?;
     let mut cursor = cell_offset;
-    let (payload_size, consumed) = sqlite_read_varint(page, cursor).ok_or_else(|| String::from("invalid SQLite payload-size varint"))?;
+    let (payload_size, consumed) = sqlite_read_varint(page, cursor)
+        .ok_or_else(|| String::from("invalid SQLite payload-size varint"))?;
     cursor += consumed;
-    let (_, consumed) = sqlite_read_varint(page, cursor).ok_or_else(|| String::from("invalid SQLite rowid varint"))?;
+    let (_, consumed) = sqlite_read_varint(page, cursor)
+        .ok_or_else(|| String::from("invalid SQLite rowid varint"))?;
     cursor += consumed;
 
-    let payload_size = usize::try_from(payload_size).map_err(|_| String::from("SQLite payload size overflows address space"))?;
+    let payload_size = usize::try_from(payload_size)
+        .map_err(|_| String::from("SQLite payload size overflows address space"))?;
     if payload_size > MAX_SQLITE_RECORD_SIZE {
         return Err(String::from("SQLite record exceeds inspection size limit"));
     }
@@ -1912,14 +2341,24 @@ fn sqlite_read_leaf_payload(
         payload_size
     } else {
         let candidate = min_local + (payload_size - min_local) % (usable_size - 4);
-        if candidate > max_local { min_local } else { candidate }
+        if candidate > max_local {
+            min_local
+        } else {
+            candidate
+        }
     };
 
-    let local_end = cursor.checked_add(local_size).ok_or_else(|| String::from("SQLite local payload offset overflow"))?;
+    let local_end = cursor
+        .checked_add(local_size)
+        .ok_or_else(|| String::from("SQLite local payload offset overflow"))?;
     if local_end > usable_size {
-        return Err(String::from("SQLite local payload overlaps reserved page bytes"));
+        return Err(String::from(
+            "SQLite local payload overlaps reserved page bytes",
+        ));
     }
-    let local = page.get(cursor..local_end).ok_or_else(|| String::from("truncated SQLite local payload"))?;
+    let local = page
+        .get(cursor..local_end)
+        .ok_or_else(|| String::from("truncated SQLite local payload"))?;
     let mut payload = Vec::with_capacity(payload_size);
     payload.extend_from_slice(local);
     if payload.len() == payload_size {
@@ -1928,23 +2367,37 @@ fn sqlite_read_leaf_payload(
 
     let overflow_pointer = local_end;
     if overflow_pointer + 4 > usable_size {
-        return Err(String::from("SQLite overflow pointer overlaps reserved page bytes"));
+        return Err(String::from(
+            "SQLite overflow pointer overlaps reserved page bytes",
+        ));
     }
-    let pointer_bytes = page.get(overflow_pointer..overflow_pointer + 4).ok_or_else(|| String::from("missing SQLite overflow page pointer"))?;
-    let mut overflow_page = u32::from_be_bytes([pointer_bytes[0], pointer_bytes[1], pointer_bytes[2], pointer_bytes[3]]);
+    let pointer_bytes = page
+        .get(overflow_pointer..overflow_pointer + 4)
+        .ok_or_else(|| String::from("missing SQLite overflow page pointer"))?;
+    let mut overflow_page = u32::from_be_bytes([
+        pointer_bytes[0],
+        pointer_bytes[1],
+        pointer_bytes[2],
+        pointer_bytes[3],
+    ]);
     let mut pages_read = 0usize;
     let mut visited = HashSet::new();
 
     while payload.len() < payload_size {
         pages_read += 1;
-        if pages_read > MAX_SQLITE_OVERFLOW_PAGES || overflow_page == 0 || overflow_page as usize > page_count {
+        if pages_read > MAX_SQLITE_OVERFLOW_PAGES
+            || overflow_page == 0
+            || overflow_page as usize > page_count
+        {
             return Err(String::from("invalid or excessive SQLite overflow chain"));
         }
         if !visited.insert(overflow_page) {
             return Err(String::from("SQLite overflow chain contains a cycle"));
         }
         let overflow_start = (overflow_page as usize - 1) * page_size;
-        let overflow = bytes.get(overflow_start..overflow_start + usable_size).ok_or_else(|| String::from("truncated SQLite overflow page"))?;
+        let overflow = bytes
+            .get(overflow_start..overflow_start + usable_size)
+            .ok_or_else(|| String::from("truncated SQLite overflow page"))?;
         let next = u32::from_be_bytes([overflow[0], overflow[1], overflow[2], overflow[3]]);
         let remaining = payload_size - payload.len();
         let chunk_size = remaining.min(usable_size - 4);
@@ -2001,7 +2454,12 @@ fn sqlite_parse_record(payload: &[u8]) -> Option<Vec<SqliteValue>> {
             5 => 6,
             6 | 7 => 8,
             10 | 11 => return None,
-            value if value >= 12 => usize::try_from(if value % 2 == 0 { (value - 12) / 2 } else { (value - 13) / 2 }).ok()?,
+            value if value >= 12 => usize::try_from(if value % 2 == 0 {
+                (value - 12) / 2
+            } else {
+                (value - 13) / 2
+            })
+            .ok()?,
             _ => return None,
         };
         let end = data_cursor.checked_add(length)?;
@@ -2013,7 +2471,9 @@ fn sqlite_parse_record(payload: &[u8]) -> Option<Vec<SqliteValue>> {
             1..=6 => SqliteValue::Integer(sqlite_signed_integer(value_bytes)?),
             7 => SqliteValue::Other,
             value if value >= 12 && value % 2 == 0 => SqliteValue::Blob(value_bytes.to_vec()),
-            value if value >= 13 => SqliteValue::Text(String::from_utf8(value_bytes.to_vec()).ok()?),
+            value if value >= 13 => {
+                SqliteValue::Text(String::from_utf8(value_bytes.to_vec()).ok()?)
+            }
             _ => return None,
         };
         fields.push(value);
@@ -2063,18 +2523,44 @@ fn parse_rpm_header_package(header: &[u8]) -> Option<(String, String)> {
 
     for index in 0..index_count {
         let offset = index_start + index * 16;
-        let tag = u32::from_be_bytes([header[offset], header[offset + 1], header[offset + 2], header[offset + 3]]);
-        let kind = u32::from_be_bytes([header[offset + 4], header[offset + 5], header[offset + 6], header[offset + 7]]);
-        let data_offset = u32::from_be_bytes([header[offset + 8], header[offset + 9], header[offset + 10], header[offset + 11]]) as usize;
-        let count = u32::from_be_bytes([header[offset + 12], header[offset + 13], header[offset + 14], header[offset + 15]]);
+        let tag = u32::from_be_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ]);
+        let kind = u32::from_be_bytes([
+            header[offset + 4],
+            header[offset + 5],
+            header[offset + 6],
+            header[offset + 7],
+        ]);
+        let data_offset = u32::from_be_bytes([
+            header[offset + 8],
+            header[offset + 9],
+            header[offset + 10],
+            header[offset + 11],
+        ]) as usize;
+        let count = u32::from_be_bytes([
+            header[offset + 12],
+            header[offset + 13],
+            header[offset + 14],
+            header[offset + 15],
+        ]);
         if data_offset > data_size {
             return None;
         }
         let value_start = data_start.checked_add(data_offset)?;
         match tag {
             1000..=1002 if kind == 6 && count == 1 => {
-                let value_end = header.get(value_start..data_end)?.iter().position(|byte| *byte == 0)? + value_start;
-                let value = std::str::from_utf8(header.get(value_start..value_end)?).ok()?.to_string();
+                let value_end = header
+                    .get(value_start..data_end)?
+                    .iter()
+                    .position(|byte| *byte == 0)?
+                    + value_start;
+                let value = std::str::from_utf8(header.get(value_start..value_end)?)
+                    .ok()?
+                    .to_string();
                 match tag {
                     1000 => name = Some(value),
                     1001 => version = Some(value),
@@ -2088,7 +2574,9 @@ fn parse_rpm_header_package(header: &[u8]) -> Option<(String, String)> {
             }
             1003 if kind == 5 && count == 1 => {
                 let bytes = header.get(value_start..value_start + 8)?;
-                epoch = u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+                epoch = u64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
             }
             _ => {}
         }
@@ -2175,7 +2663,9 @@ fn find_apk_package_version(path: &str, names: &[&str]) -> Result<Option<String>
         Err(error) => return Err(error.to_string()),
     };
     if metadata.len() > MAX_PACKAGE_STATUS_SIZE {
-        return Err(String::from("apk installed database exceeds inspection size limit"));
+        return Err(String::from(
+            "apk installed database exceeds inspection size limit",
+        ));
     }
     let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
     return Ok(find_apk_package_version_in_text(&text, names));
@@ -2267,7 +2757,10 @@ fn package_upstream_lookup(package: &PackageLookup) -> Option<(Version, String)>
     };
     let upstream = package_upstream_version(package_text)?;
     let version = Version::parse(&upstream)?;
-    return Some((version, format!("native package {package_text}; upstream {upstream}")));
+    return Some((
+        version,
+        format!("native package {package_text}; upstream {upstream}"),
+    ));
 }
 
 /// Parse the full native package version without dropping epoch or revision.
@@ -2287,7 +2780,9 @@ fn emit_package_unavailable(report: &mut Report, component: &str, package: &Pack
         PackageLookup::Missing => report.info(
             "hardening",
             format!("cve {component}"),
-            format!("installed {component} package was not found in supported native package metadata"),
+            format!(
+                "installed {component} package was not found in supported native package metadata"
+            ),
         ),
         PackageLookup::Unavailable(reason) => report.unverified(
             Severity::Medium,
@@ -2368,7 +2863,11 @@ mod tests {
         header[18..20].copy_from_slice(&62u16.to_le_bytes());
         assert_eq!(
             parse_elf_identity(&header),
-            Some(ElfIdentity { class: 2, endian: 1, machine: 62 })
+            Some(ElfIdentity {
+                class: 2,
+                endian: 1,
+                machine: 62
+            })
         );
         assert_eq!(elf_machine_name(62), "x86_64");
     }
@@ -2477,7 +2976,8 @@ mod tests {
 
     #[test]
     fn dpkg_parser_ignores_uninstalled_packages() {
-        let status = "Package: openssh-server\nStatus: deinstall ok config-files\nVersion: 1:9.2p1-2\n";
+        let status =
+            "Package: openssh-server\nStatus: deinstall ok config-files\nVersion: 1:9.2p1-2\n";
         assert_eq!(find_dpkg_package_version(status, &["openssh-server"]), None);
     }
 
@@ -2493,11 +2993,13 @@ mod tests {
         );
     }
 
-
     #[test]
     fn pacman_desc_parser_reads_name_and_version() {
         let desc = "%NAME%\nopenssh\n\n%VERSION%\n9.9p2-1\n";
-        assert_eq!(parse_pacman_desc(desc), Some(("openssh", String::from("9.9p2-1"))));
+        assert_eq!(
+            parse_pacman_desc(desc),
+            Some(("openssh", String::from("9.9p2-1")))
+        );
     }
 
     #[test]
@@ -2511,7 +3013,10 @@ mod tests {
 
     #[test]
     fn alpine_package_revision_is_removed_without_losing_patch_level() {
-        assert_eq!(package_upstream_version("9.9_p2-r0").as_deref(), Some("9.9p2"));
+        assert_eq!(
+            package_upstream_version("9.9_p2-r0").as_deref(),
+            Some("9.9p2")
+        );
     }
 
     #[test]
@@ -2527,11 +3032,26 @@ mod tests {
 
     #[test]
     fn login_grace_time_parser_handles_directive_and_uncertainty() {
-        assert_eq!(parse_login_grace_time("LoginGraceTime 0\n"), GraceTime::Zero);
-        assert_eq!(parse_login_grace_time("LoginGraceTime 0s\n"), GraceTime::Zero);
-        assert_eq!(parse_login_grace_time("LoginGraceTime 120\n"), GraceTime::NonZero);
-        assert_eq!(parse_login_grace_time("Include /etc/ssh/sshd_config.d/*.conf\n"), GraceTime::Unknown);
-        assert_eq!(parse_login_grace_time("Match User test\nLoginGraceTime 0\n"), GraceTime::Unknown);
+        assert_eq!(
+            parse_login_grace_time("LoginGraceTime 0\n"),
+            GraceTime::Zero
+        );
+        assert_eq!(
+            parse_login_grace_time("LoginGraceTime 0s\n"),
+            GraceTime::Zero
+        );
+        assert_eq!(
+            parse_login_grace_time("LoginGraceTime 120\n"),
+            GraceTime::NonZero
+        );
+        assert_eq!(
+            parse_login_grace_time("Include /etc/ssh/sshd_config.d/*.conf\n"),
+            GraceTime::Unknown
+        );
+        assert_eq!(
+            parse_login_grace_time("Match User test\nLoginGraceTime 0\n"),
+            GraceTime::Unknown
+        );
     }
 
     #[test]
@@ -2544,7 +3064,11 @@ mod tests {
     fn taint_decoder_preserves_unknown_bits() {
         let decoded = decode_taint_flags((1u64 << 7) | (1u64 << 40));
         assert!(decoded.iter().any(|value| value == "kernel Oops/BUG"));
-        assert!(decoded.iter().any(|value| value == "unknown bits 0x10000000000"));
+        assert!(
+            decoded
+                .iter()
+                .any(|value| value == "unknown bits 0x10000000000")
+        );
     }
 
     #[test]

@@ -216,9 +216,7 @@ pub fn binary_version(program: &str, arguments: &[&str]) -> Probe<String> {
     match first_version_token(&text) {
         Some(version) => return Probe::Value(version),
         None => {
-            return Probe::Error(format!(
-                "{program} did not print a recognizable version"
-            ));
+            return Probe::Error(format!("{program} did not print a recognizable version"));
         }
     }
 }
@@ -320,31 +318,35 @@ fn evaluate_userns_policy(
             let clone_enabled = match clone.as_str() {
                 "0" => false,
                 "1" => true,
-                _ => return Probe::Error(format!(
-                    "unrecognized kernel.unprivileged_userns_clone value: {clone}"
-                )),
+                _ => {
+                    return Probe::Error(format!(
+                        "unrecognized kernel.unprivileged_userns_clone value: {clone}"
+                    ));
+                }
             };
             let limit = match limit.parse::<u64>() {
                 Ok(limit) => limit,
-                Err(_) => return Probe::Error(format!(
-                    "unparsable user.max_user_namespaces: {limit}"
-                )),
+                Err(_) => {
+                    return Probe::Error(format!("unparsable user.max_user_namespaces: {limit}"));
+                }
             };
             return Probe::Value(clone_enabled && limit > 0);
         }
         (Probe::Value(clone), Probe::Absent) => match clone.as_str() {
             "0" => return Probe::Value(false),
             "1" => return Probe::Value(true),
-            _ => return Probe::Error(format!(
-                "unrecognized kernel.unprivileged_userns_clone value: {clone}"
-            )),
+            _ => {
+                return Probe::Error(format!(
+                    "unrecognized kernel.unprivileged_userns_clone value: {clone}"
+                ));
+            }
         },
         (Probe::Absent, Probe::Value(limit)) => {
             let limit = match limit.parse::<u64>() {
                 Ok(limit) => limit,
-                Err(_) => return Probe::Error(format!(
-                    "unparsable user.max_user_namespaces: {limit}"
-                )),
+                Err(_) => {
+                    return Probe::Error(format!("unparsable user.max_user_namespaces: {limit}"));
+                }
             };
             if limit == 0 {
                 return Probe::Value(false);
@@ -799,7 +801,9 @@ fn advisory_line_entry(
     // Legacy: distro, component, CVE, fixed-version[, release].
     if fields[1].eq_ignore_ascii_case(component) && fields[2].eq_ignore_ascii_case(cve) {
         let row_release = fields.get(4).map(|value| value.trim()).unwrap_or("");
-        if !row_release.is_empty() && (release.is_empty() || !row_release.eq_ignore_ascii_case(release)) {
+        if !row_release.is_empty()
+            && (release.is_empty() || !row_release.eq_ignore_ascii_case(release))
+        {
             return None;
         }
         return Some(fields[3].trim().to_string());
@@ -890,19 +894,43 @@ mod tests {
     #[test]
     fn advisory_line_parser_supports_release_first_legacy_and_release_suffix() {
         assert_eq!(
-            advisory_line_entry("ubuntu", "noble", "linux-kernel", "CVE-2026-1000", "ubuntu\tnoble\tlinux-kernel\tCVE-2026-1000\t6.8.0-90.91"),
+            advisory_line_entry(
+                "ubuntu",
+                "noble",
+                "linux-kernel",
+                "CVE-2026-1000",
+                "ubuntu\tnoble\tlinux-kernel\tCVE-2026-1000\t6.8.0-90.91"
+            ),
             Some(String::from("6.8.0-90.91"))
         );
         assert_eq!(
-            advisory_line_entry("ubuntu", "jammy", "linux-kernel", "CVE-2026-1000", "ubuntu\tnoble\tlinux-kernel\tCVE-2026-1000\t6.8.0-90.91"),
+            advisory_line_entry(
+                "ubuntu",
+                "jammy",
+                "linux-kernel",
+                "CVE-2026-1000",
+                "ubuntu\tnoble\tlinux-kernel\tCVE-2026-1000\t6.8.0-90.91"
+            ),
             None
         );
         assert_eq!(
-            advisory_line_entry("debian", "bookworm", "linux-kernel", "CVE-2026-1000", "debian\tlinux-kernel\tCVE-2026-1000\t6.1.120-1\tbookworm"),
+            advisory_line_entry(
+                "debian",
+                "bookworm",
+                "linux-kernel",
+                "CVE-2026-1000",
+                "debian\tlinux-kernel\tCVE-2026-1000\t6.1.120-1\tbookworm"
+            ),
             Some(String::from("6.1.120-1"))
         );
         assert_eq!(
-            advisory_line_entry("debian", "bookworm", "linux-kernel", "CVE-2026-1000", "debian\tlinux-kernel\tCVE-2026-1000\t6.1.120-1"),
+            advisory_line_entry(
+                "debian",
+                "bookworm",
+                "linux-kernel",
+                "CVE-2026-1000",
+                "debian\tlinux-kernel\tCVE-2026-1000\t6.1.120-1"
+            ),
             Some(String::from("6.1.120-1"))
         );
     }
@@ -911,8 +939,14 @@ mod tests {
     fn config_parser_reads_values() {
         let text = "CONFIG_FOO=y\n# CONFIG_BAR is not set\nCONFIG_BAZ=m\n";
         let config = parse_kernel_config(text);
-        assert_eq!(config.get("CONFIG_FOO").map(|value| value.as_str()), Some("y"));
-        assert_eq!(config.get("CONFIG_BAZ").map(|value| value.as_str()), Some("m"));
+        assert_eq!(
+            config.get("CONFIG_FOO").map(|value| value.as_str()),
+            Some("y")
+        );
+        assert_eq!(
+            config.get("CONFIG_BAZ").map(|value| value.as_str()),
+            Some("m")
+        );
         assert_eq!(config.get("CONFIG_BAR"), None);
     }
 
@@ -931,10 +965,8 @@ mod tests {
 
     #[test]
     fn userns_policy_respects_zero_namespace_limit_even_when_clone_is_enabled() {
-        let result = evaluate_userns_policy(
-            Probe::Value("1".to_string()),
-            Probe::Value("0".to_string()),
-        );
+        let result =
+            evaluate_userns_policy(Probe::Value("1".to_string()), Probe::Value("0".to_string()));
         assert_eq!(result.value(), Some(false));
     }
 
@@ -949,10 +981,7 @@ mod tests {
 
     #[test]
     fn positive_namespace_quota_alone_does_not_prove_unprivileged_access() {
-        let result = evaluate_userns_policy(
-            Probe::Absent,
-            Probe::Value("65536".to_string()),
-        );
+        let result = evaluate_userns_policy(Probe::Absent, Probe::Value("65536".to_string()));
         assert!(result.is_absent());
     }
 
