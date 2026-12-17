@@ -1,6 +1,3 @@
-// The project deliberately uses explicit, expanded control flow and explicit
-// return statements. These style lints would otherwise rewrite the code into
-// the compressed form that the project explicitly avoids.
 #![allow(clippy::needless_return)]
 #![allow(clippy::bool_comparison)]
 #![allow(clippy::bool_assert_comparison)]

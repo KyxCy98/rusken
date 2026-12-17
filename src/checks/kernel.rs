@@ -63,9 +63,13 @@ pub fn run(context: &ScanContext, report: &mut Report) {
     };
 
     report.info("kernel", "sysname", identity.sysname.clone());
+
     report.info("kernel", "release", identity.release.clone());
+
     report.info("kernel", "version", identity.version.clone());
+
     report.info("kernel", "machine", identity.machine.clone());
+
     report.info(
         "kernel",
         "distribution",

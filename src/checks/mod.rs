@@ -1,4 +1,5 @@
 mod accounts;
+mod cronjob;
 pub(crate) mod cvedb;
 mod dev;
 mod hardening;
@@ -22,6 +23,7 @@ pub fn all() -> Vec<Box<dyn Check>> {
     checks.push(Box::new(dev::DevCheck));
     checks.push(Box::new(sudo::SudoCheck));
     checks.push(Box::new(accounts::AccountsCheck));
+    checks.push(Box::new(cronjob::CronJobCheck));
     checks.push(Box::new(hardening::HardeningCheck));
 
     return checks;

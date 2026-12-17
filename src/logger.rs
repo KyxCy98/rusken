@@ -298,6 +298,83 @@ pub fn error(message: &str) {
     let _ = writeln!(output, "[ERROR] {message}");
 }
 
+/// Verbosity levels for diagnostic logs written to stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Info,
+    Debug,
+    Trace,
+}
+
+pub fn parse_log_level(value: &str) -> Option<LogLevel> {
+    let normalized = value.trim().to_ascii_lowercase();
+    return match normalized.as_str() {
+        "off" | "none" | "silent" => Some(LogLevel::Off),
+        "error" => Some(LogLevel::Error),
+        "info" => Some(LogLevel::Info),
+        "debug" => Some(LogLevel::Debug),
+        "trace" => Some(LogLevel::Trace),
+        _ => None,
+    };
+}
+
+/// Resolve the active diagnostic level from `RUSKEN_LOG`.
+///
+/// The default is `info` so module progress is visible without configuration.
+/// Set `RUSKEN_LOG=off` to silence diagnostic logs.
+pub fn configured_log_level() -> LogLevel {
+    match std::env::var("RUSKEN_LOG") {
+        Ok(value) => match parse_log_level(&value) {
+            Some(level) => return level,
+            None => return LogLevel::Info,
+        },
+        Err(_) => return LogLevel::Info,
+    }
+}
+
+fn log_level_label(level: LogLevel) -> &'static str {
+    return match level {
+        LogLevel::Off => "OFF",
+        LogLevel::Error => "ERROR",
+        LogLevel::Info => "INFO",
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Trace => "TRACE",
+    };
+}
+
+pub fn log(level: LogLevel, target: &str, message: &str) {
+    if level == LogLevel::Off {
+        return;
+    }
+    let configured = configured_log_level();
+    if level > configured {
+        return;
+    }
+    let stderr = io::stderr();
+    let mut output = stderr.lock();
+    let _ = writeln!(
+        output,
+        "[{}] {}: {}",
+        log_level_label(level),
+        target,
+        message
+    );
+}
+
+pub fn info(target: &str, message: &str) {
+    log(LogLevel::Info, target, message);
+}
+
+pub fn debug(target: &str, message: &str) {
+    log(LogLevel::Debug, target, message);
+}
+
+pub fn trace(target: &str, message: &str) {
+    log(LogLevel::Trace, target, message);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +471,17 @@ mod tests {
         assert!(summary.contains("Critical"));
         assert!(summary.contains("High"));
         assert_eq!(summary.contains("Medium"), false);
+    }
+
+    #[test]
+    fn log_levels_parse_and_order() {
+        assert_eq!(parse_log_level("off"), Some(LogLevel::Off));
+        assert_eq!(parse_log_level("INFO"), Some(LogLevel::Info));
+        assert_eq!(parse_log_level(" Debug "), Some(LogLevel::Debug));
+        assert_eq!(parse_log_level("trace"), Some(LogLevel::Trace));
+        assert_eq!(parse_log_level("invalid"), None);
+        assert!(LogLevel::Debug > LogLevel::Info);
+        assert!(LogLevel::Info > LogLevel::Off);
     }
 
     #[test]
